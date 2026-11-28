@@ -1,0 +1,6 @@
+// Generated frontend assets are copied here by scripts/sync-frontend.mjs before
+// `mygo build`. Only this ignore file is tracked so a clean checkout can still
+// compile: the embed below then contains no index.html and the launcher simply
+// leaves the service's existing static page in place.
+*
+!.gitignore
