@@ -72,6 +72,8 @@ export function analyzeReplay(replay, options = {}) {
   const warnings = [];
   if (!frames.length) warnings.push('没有局面帧，无法分析。');
   if (frames.length < logs.length) warnings.push(`局面帧(${frames.length})少于棋步(${logs.length})，末尾棋步可能缺少走子前局面。`);
+  if (logs.some(log => !Number.isInteger(log.frameIndex)) && frames.length > logs.length)
+    warnings.push('旧棋谱缺少逐帧索引且含非走子帧，评分可能对应错误局面。');
 
   let rngState = seed >>> 0;
   const rng = () => ((rngState = (1664525 * rngState + 1013904223) >>> 0) / 4294967296);
@@ -83,7 +85,7 @@ export function analyzeReplay(replay, options = {}) {
     const frameIndex = Number.isInteger(log.frameIndex) ? log.frameIndex : i;
     const frame = frames[frameIndex];
     if (!frame?.state?.pieces) {
-      moves.push({ ply: i + 1, seat: log.seat, from: log.from, to: log.to,
+      moves.push({ ply: i + 1, frameIndex, seat: log.seat, from: log.from, to: log.to,
         analysis: { ok: false, errorClass: 'unknown', explanation: '缺少走子前局面帧。', calibrationNote: CALIBRATION_NOTE,
           coverage: { legalMoves: 0, evaluated: 0, ratio: 0, exhaustive: false },
           moveClasses: { bestCandidate: null, bestEvaluated: null, actualMove: { from: log.from, to: log.to },
@@ -93,7 +95,7 @@ export function analyzeReplay(replay, options = {}) {
     }
     const remaining = overallDeadline - Date.now();
     if (remaining <= 0) {
-      moves.push({ ply: i + 1, seat: log.seat, username: log.username || null,
+      moves.push({ ply: i + 1, frameIndex, seat: log.seat, username: log.username || null,
         from: log.from, to: log.to,
         analysis: { ok: false, errorClass: 'unanalyzed', explanation: '整局计算预算耗尽，未分析该步。',
           calibrationNote: CALIBRATION_NOTE, infoView: 'dark',
@@ -113,7 +115,7 @@ export function analyzeReplay(replay, options = {}) {
       historyForSeat(logs, i, log.seat),
       { budgetMs: stepBudget, maxCandidates, maxSamples, rng });
     moves.push({
-      ply: i + 1, seat: log.seat, username: log.username || null,
+      ply: i + 1, frameIndex, seat: log.seat, username: log.username || null,
       from: log.from, to: log.to,
       analysis: {
         ok: analysis.ok, best: analysis.best, actual: analysis.actual,
@@ -146,14 +148,14 @@ export function analyzeReplay(replay, options = {}) {
   }
 
   const curve = moves.map(m => ({
-    ply: m.ply, seat: m.seat,
+    ply: m.ply, frameIndex: m.frameIndex, seat: m.seat,
     score: m.analysis.actual?.score ?? null,
     bestScore: m.analysis.best?.score ?? null,
     loss: m.analysis.scoreLoss ?? null,
     errorClass: m.analysis.errorClass,
   }));
   const blunders = moves.filter(m => ['mistake', 'blunder'].includes(m.analysis.errorClass))
-    .map(m => ({ ply: m.ply, seat: m.seat, from: m.from, to: m.to,
+    .map(m => ({ ply: m.ply, frameIndex: m.frameIndex, seat: m.seat, from: m.from, to: m.to,
       best: m.analysis.best, loss: m.analysis.scoreLoss, errorClass: m.analysis.errorClass,
       explanation: m.analysis.explanation }));
 

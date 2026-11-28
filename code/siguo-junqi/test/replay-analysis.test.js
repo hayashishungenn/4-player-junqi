@@ -28,6 +28,14 @@ function winningReplay(revealed = true) {
   };
 }
 
+test('旧棋谱缺少逐帧索引且含非走子帧时给出告警', () => {
+  const replay = winningReplay();
+  assert.ok(replay.frames.length > replay.logs.length, '样本应含非走子帧');
+  const report = analyzeReplay(replay, { budgetMs: 50, mode: 'ffa', seed: 3 });
+  assert.ok(report.warnings.some(warning => warning.includes('旧棋谱缺少逐帧索引')),
+    `应提示评分可能错位，实际告警：${JSON.stringify(report.warnings)}`);
+});
+
 test('projectFrame 把对手暗子隐藏，己方与已公开子保留', () => {
   const replay = winningReplay(false);
   const view = projectFrame(replay.frames[0].state, 'north', 'ffa', ['north', 'south']);

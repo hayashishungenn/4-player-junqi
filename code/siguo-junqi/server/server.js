@@ -605,7 +605,10 @@ app.get('/api/rooms/:code/replay', (req, res) => {
     const viewer = room.players.find(p => p.username === user.username && p.socketId) ||
       [...room.spectators.values()].find(p => p.username === user.username);
     if (!viewer) return res.status(403).json({ error: '请先进入正在进行的房间' });
-    const frames = room.replay.frames.map(({time,state}) => ({time,state:{
+    const frames = room.replay.frames.map(({time,state,frameIndex,moveNumber}) => ({time,
+      frameIndex: Number.isInteger(frameIndex) ? frameIndex : null,
+      moveNumber: Number.isInteger(moveNumber) ? moveNumber : null,
+      state:{
       turn:state.turn,phase:state.phase,lastMove:state.lastMove,
       players:state.players,
       pieces:state.pieces.filter(piece=>piece.position).map(piece=>({
@@ -1209,7 +1212,15 @@ function emitRoom(room) {
     const frame = { pieces: room.pieces, turn: room.turn, phase: room.phase, lastMove: room.lastMove, players: room.players.map(p => ({ name: p.name, seat: p.seat, eliminated: p.eliminated })) };
     const previous = room.replay.frames.at(-1);
     if (!previous || JSON.stringify(frame) !== JSON.stringify(previous.state)) {
-      room.replay.frames.push({ time: Date.now(), state: structuredClone(frame) });
+      const frames = room.replay.frames;
+      const previousPly = previous?.moveNumber ?? null;
+      const movePly = frame.lastMove && Number.isInteger(frame.lastMove.ply) ? frame.lastMove.ply : null;
+      frames.push({
+        time: Date.now(),
+        frameIndex: frames.length,
+        moveNumber: movePly !== null && movePly !== previousPly ? movePly : null,
+        state: structuredClone(frame),
+      });
     }
     room.replay.winner = room.winner;
     if(room.phase==='finished'){room.replay.completed=true;room.replay.finishedAt=room.finishedAt;room.replay.ratingChanges=room.ratingChanges;}

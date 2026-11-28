@@ -139,6 +139,8 @@ test('真实棋谱回放：每步评分与实际着法一一对应，暗棋视�
   const logs = replay.logs.filter(l => l.kind === 'move');
   assert.ok(logs.length >= 12, `应有足够棋步，实际 ${logs.length}`);
   assert.ok(logs.every(l => Number.isInteger(l.frameIndex)), '每步应记录 frameIndex');
+  assert.ok(replay.frames.every((f, i) => f.frameIndex === i), '每帧应记录自身 frameIndex');
+  assert.ok(replay.frames.some(f => Number.isInteger(f.moveNumber)), '走子帧应记录 moveNumber');
   // 走子前帧中攻击方必须位于 from。
   for (const log of logs) {
     const before = replay.frames[log.frameIndex]?.state;
