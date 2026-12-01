@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { applyEvent, initialState } from "./app-state";
-import { applyTerminalToStorage, clearSeatSession, readAuth, readSeatSession, writeAuth, writeSeatSession, type IdentityStores, type StorageLike } from "./storage";
+import { applyTerminalToStorage, clearSeatSession, readAuth, readSeatSession, SEAT_SESSION_KEY, writeAuth, writeSeatSession, type IdentityStores, type StorageLike } from "./storage";
 
 declare const Bun: { file(path: URL): { text(): Promise<string> } };
 
@@ -68,9 +68,21 @@ describe("CR-06 座位会话与终止路径", () => {
     expect(readSeatSession(stores)).toBeNull();
   });
 
+  it("座位令牌按房间归属，旧裸令牌不能跨房恢复", () => {
+    const stores: IdentityStores = { localStorage: memory(), sessionStorage: memory() };
+    writeSeatSession(stores, "seat-token", "room01");
+    expect(readSeatSession(stores, "ROOM01")).toBe("seat-token");
+    expect(readSeatSession(stores, "room02")).toBeNull();
+    expect(readSeatSession(stores)).toBe("seat-token");
+
+    stores.sessionStorage.setItem(SEAT_SESSION_KEY, "legacy-bare-token");
+    expect(readSeatSession(stores, "room01")).toBeNull();
+    expect(readSeatSession(stores)).toBe("legacy-bare-token");
+  });
+
   it("前端在收到 session 事件时写入/撤销座位令牌，并在终止时落盘清理", async () => {
     const app = await Bun.file(new URL("./app.ts", import.meta.url)).text();
-    expect(app).toContain('if (event.data.token) writeSeatSession(stores, event.data.token)');
+    expect(app).toContain('writeSeatSession(stores, event.data.token, event.data.code ?? "")');
     expect(app).toContain("applyTerminalToStorage(stores, event.kind)");
     expect(app).toContain('event.kind === "account-deleted"');
   });

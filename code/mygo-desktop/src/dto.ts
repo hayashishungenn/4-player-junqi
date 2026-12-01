@@ -206,13 +206,30 @@ export interface AnalysisMoveDto {
 
 export interface AnalysisReportDto {
   code: string;
-  status: "missing" | "pending" | "partial" | "ready" | "failed";
+  status: AnalysisStatus;
   moves: AnalysisMoveDto[];
   error?: string;
   curve?: Array<{ frameIndex?: number; ply?: number; loss: number | null }>;
   blunders?: Array<{ frameIndex?: number; ply?: number; seat?: Seat | string; errorClass?: string; loss?: number | null; explanation?: string }>;
   summary?: { totalMoves?: number; analyzedMoves?: number };
+  warningCodes?: string[];
+  coverage?: { analyzedMoves: number; totalMoves: number; limited: boolean };
 }
+
+/** 分析报告状态与告警码的单一枚举来源，前端归一化与展示共用。 */
+export const ANALYSIS_STATUSES = ["missing", "pending", "partial", "ready", "failed"] as const;
+export type AnalysisStatus = typeof ANALYSIS_STATUSES[number];
+
+export const ANALYSIS_WARNING_CODES = [
+  "legacy-replay",
+  "frame-shortage",
+  "budget-exhausted",
+  "missing-frames",
+  "missing-frame",
+  "uncompared-move",
+  "analysis-truncated",
+] as const;
+export type AnalysisWarningCode = typeof ANALYSIS_WARNING_CODES[number];
 
 export interface SessionDto {
   code: string | null;

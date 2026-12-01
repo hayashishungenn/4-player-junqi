@@ -149,6 +149,11 @@ if (marker && serverPort > 0 && shutdownPort > 0 && token) {
     // server/server.js already flushes accounts/rooms/moderation/BOT state on SIGINT.
     setTimeout(() => process.emit('SIGINT'), 25);
   });
+  shutdown.on('error', (err) => {
+    // A listen failure must not become an unhandled 'error' event that crashes
+    // the service; the launcher's identity probe will report the missing port.
+    console.error('[desktop-adapter] shutdown endpoint error: ' + err.message);
+  });
   shutdown.listen(shutdownPort, '127.0.0.1', () => {
     console.error('[desktop-adapter] shutdown endpoint on 127.0.0.1:' + shutdownPort);
   });

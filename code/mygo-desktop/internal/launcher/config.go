@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mygo-desktop/internal/privatefile"
 )
 
 //go:embed adapter.cjs
@@ -25,6 +27,8 @@ type Config struct {
 	Port         string
 	ShutdownPort string
 	Token        string
+	// AdminKey 与停止令牌相互独立，每次加载配置时随机生成，不从令牌派生。
+	AdminKey     string
 	ServerDir    string
 	DataDir      string
 	Origin       string
@@ -47,9 +51,22 @@ func firstEnv(getenv func(string) string, keys ...string) string {
 	return ""
 }
 
-func validPort(value string) bool {
+func normalizePort(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	value = strings.TrimPrefix(value, "+")
+	if value == "" {
+		return "", false
+	}
 	n, err := strconv.Atoi(value)
-	return err == nil && n > 0 && n < 65536
+	if err != nil || n <= 0 || n > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
+}
+
+func validPort(value string) bool {
+	_, ok := normalizePort(value)
+	return ok
 }
 
 func findServerDir(execDir, cwd string, getenv func(string) string) (string, error) {
@@ -103,6 +120,8 @@ func LoadConfig(execDir, cwd string, getenv func(string) string) (Config, error)
 	if !validPort(shutdownPort) {
 		return Config{}, fmt.Errorf("无效停止端口: %s", shutdownPort)
 	}
+	port, _ = normalizePort(port)
+	shutdownPort, _ = normalizePort(shutdownPort)
 	if port == shutdownPort {
 		return Config{}, fmt.Errorf("服务端口与停止端口不能相同: %s", port)
 	}
@@ -120,11 +139,19 @@ func LoadConfig(execDir, cwd string, getenv func(string) string) (Config, error)
 		dataDir = filepath.Join(base, "siguo-junqi-desktop")
 	}
 	token := firstEnv(getenv, "SIGUO_DESKTOP_SHUTDOWN_TOKEN", "MYGO_DESKTOP_SHUTDOWN_TOKEN")
+	if token != "" && len(token) < 32 {
+		return Config{}, fmt.Errorf("停止令牌长度不足 32 字符")
+	}
 	if token == "" {
 		token, err = randomToken()
 		if err != nil {
 			return Config{}, fmt.Errorf("生成停止令牌失败: %w", err)
 		}
+	}
+	// 管理密钥独立随机生成，绝不复用或派生停止令牌。
+	adminKey, err := randomToken()
+	if err != nil {
+		return Config{}, fmt.Errorf("生成管理密钥失败: %w", err)
 	}
 
 	origin := "http://127.0.0.1:" + port
@@ -154,6 +181,7 @@ func LoadConfig(execDir, cwd string, getenv func(string) string) (Config, error)
 		Port:           port,
 		ShutdownPort:   shutdownPort,
 		Token:          token,
+		AdminKey:       adminKey,
 		ServerDir:      serverDir,
 		DataDir:        filepath.Clean(dataDir),
 		Origin:         origin,
@@ -168,14 +196,11 @@ func LoadConfig(execDir, cwd string, getenv func(string) string) (Config, error)
 // PrepareAdapter materialises the embedded adapter into the private data dir.
 // The adapter only activates when the launcher marker and token are present.
 func (c Config) PrepareAdapter() error {
-	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
-		return fmt.Errorf("创建数据目录失败: %w", err)
-	}
 	content, err := adapterFS.ReadFile("adapter.cjs")
 	if err != nil {
 		return fmt.Errorf("读取内嵌适配器失败: %w", err)
 	}
-	if err := os.WriteFile(c.AdapterPath, content, 0o600); err != nil {
+	if err := privatefile.Write(c.AdapterPath, content, 0o600); err != nil {
 		return fmt.Errorf("写入适配器失败: %w", err)
 	}
 	return nil

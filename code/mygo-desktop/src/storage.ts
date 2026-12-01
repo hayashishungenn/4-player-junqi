@@ -45,12 +45,28 @@ export function writeAuth(stores: IdentityStores, auth: StoredAuth): void {
 }
 
 /** Seat sessions are origin/tab scoped; never write them to localStorage. */
-export function readSeatSession(stores: IdentityStores): string | null {
-  return stores.sessionStorage.getItem(SEAT_SESSION_KEY);
+export interface StoredSeat {
+  code: string;
+  token: string;
 }
 
-export function writeSeatSession(stores: IdentityStores, token: string): void {
-  stores.sessionStorage.setItem(SEAT_SESSION_KEY, token);
+export function readSeatSession(stores: IdentityStores, code?: string): string | null {
+  try {
+    const raw = stores.sessionStorage.getItem(SEAT_SESSION_KEY);
+    if (!raw) return null;
+    // 旧格式只存裸 token，无房间归属：按房查询时不得把它当成任意房间的可恢复会话。
+    if (!raw.startsWith("{")) return code ? null : raw;
+    const value = JSON.parse(raw) as StoredSeat;
+    if (!value || typeof value.token !== "string" || typeof value.code !== "string") return null;
+    if (code && value.code.toUpperCase() !== code.toUpperCase()) return null;
+    return value.token;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSeatSession(stores: IdentityStores, token: string, code = ""): void {
+  stores.sessionStorage.setItem(SEAT_SESSION_KEY, JSON.stringify({ code: code.toUpperCase(), token }));
 }
 
 /** Used by logout and account-level termination only. */

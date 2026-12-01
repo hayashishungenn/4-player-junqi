@@ -2,7 +2,7 @@ import { applyEvent, initialState, loadPreferences, savePreferences, setClientSt
 import type { ApplicationApi } from "./adapters/api";
 import type { NodeAdapter } from "./adapters/node";
 import { renderBoard } from "./board-view";
-import { renderChat, type ChatViewHandle } from "./chat-view";
+import { renderChat, clearRetainedDrafts, type ChatViewHandle } from "./chat-view";
 import type { AccountDto, AnalysisReportDto, ChatMessageDto, RatingEntryDto, ReplayDto, RoomDto, RoomSummaryDto } from "./dto";
 import { renderReplay, type ReplayViewHandle } from "./replay-view";
 import { normalizeError } from "./errors";
@@ -94,6 +94,7 @@ export function mountApp(options: AppOptions): DesktopApp {
   const chatHandles: ChatViewHandle[] = [];
   const notified = new Set<string>();
   const activeNotifications = new Map<string, Notification>();
+  let lastTurnFrame: { code: string; viewerSeat: string | null; turn: string | null; ply: number } | null = null;
   let replayData: ReplayDto | null = null;
   let replayReport: AnalysisReportDto | null = null;
   let replayOpen = false;
@@ -114,7 +115,7 @@ export function mountApp(options: AppOptions): DesktopApp {
     if (event.type === "lobby-auth" || event.type === "auth-cleared") checking = false;
     if (event.type === "game-error") notice = event.message;
     if (event.type === "session") {
-      if (event.data.token) writeSeatSession(stores, event.data.token);
+      if (event.data.token) writeSeatSession(stores, event.data.token, event.data.code ?? "");
       else clearSeatSession(stores);
     }
     if (event.type === "terminal") {
@@ -125,11 +126,19 @@ export function mountApp(options: AppOptions): DesktopApp {
       || (event.type === "connection" && event.data.status === "disconnected")) {
       for (const key of Object.keys(pieceMarks)) delete pieceMarks[key];
       clearNotifications();
+      lastTurnFrame = null;
+      clearRetainedDrafts();
       replayData = null;
       replayReport = null;
       replayOpen = false;
     }
-    if (event.type === "chat") maybeNotify(event.scope, event.data);
+    if (event.type === "chat") {
+      maybeNotify(event.scope, event.data);
+      // 聊天事件只增量追加消息：不重建输入框，保留草稿、焦点、光标与待发送图片。
+      for (const handle of chatHandles) if (handle.scope === event.scope) handle.updateMessages(event.data);
+      return;
+    }
+    if (event.type === "room-state") maybeNotifyTurn(event.data);
     render();
   });
 
@@ -280,6 +289,7 @@ export function mountApp(options: AppOptions): DesktopApp {
       busy = true;
       render();
       void adapter.joinRoom(joinDraft).then(() => {
+        // joinRoom 只在收到服务端 session 确认后 resolve，失败走 catch 不跳转。
         busy = false;
         navigate(`/room/${joinDraft}`);
       }).catch((error) => { busy = false; notice = normalizeError(error).message; render(); });
@@ -310,16 +320,20 @@ export function mountApp(options: AppOptions): DesktopApp {
     const card = el("article", "room-card");
     const info = el("div", "room-info");
     info.append(el("strong", "", text.title), el("small", "", text.code), el("span", "muted", text.detail));
-    const seatToken = readSeatSession(stores);
+    const seatToken = readSeatSession(stores, room.code);
     const canRestore = canRestoreSeat(seatToken ? { [room.code]: seatToken } : {}, room.code);
     const enter = action(canRestore ? "继续对局" : text.action, () => {
       if (!state.server.account?.token) { navigate(`/login.html?next=${encodeURIComponent(`/room/${room.code}`)}`); return; }
       busy = true;
       render();
       const task = canRestore
-        ? adapter.joinRoom(room.code, seatToken ?? undefined)
+        ? adapter.joinRoom(room.code, { seatToken: seatToken ?? undefined })
         : adapter.watchRoom ? adapter.watchRoom(room.code) : Promise.resolve();
-      void task.then(() => { busy = false; navigate(`/room/${room.code}`); }).catch((error) => { busy = false; notice = normalizeError(error).message; render(); });
+      void task.then(() => {
+        // 进场/观战确认到达后才解除 busy 并跳转；game-error 由 catch 呈现。
+        busy = false;
+        navigate(`/room/${room.code}`);
+      }).catch((error) => { busy = false; notice = normalizeError(error).message; render(); });
     });
     card.append(info, enter);
     return card;
@@ -377,6 +391,27 @@ export function mountApp(options: AppOptions): DesktopApp {
     }
   }
 
+  function maybeNotifyTurn(room: RoomDto): void {
+    const previous = lastTurnFrame;
+    lastTurnFrame = { code: room.code, viewerSeat: room.viewerSeat, turn: room.turn, ply: room.ply };
+    if (!room.turn || !room.viewerSeat || room.turn !== room.viewerSeat) return;
+    if (!previous || previous.code !== room.code || previous.viewerSeat !== room.viewerSeat || previous.turn === room.turn) return;
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const message: ChatMessageDto = {
+      id: `turn:${room.code}:${room.ply}:${room.turn}`,
+      name: "对局",
+      text: "轮到你走棋",
+      time: Date.now(),
+    };
+    const key = notificationKey(room.code, room.viewerSeat, room.ply, message);
+    if (notified.has(key)) return;
+    notified.add(key);
+    if (!shouldNotify(state.preferences, message, state.server.account?.username ?? null, "turn")) return;
+    const item = new Notification("四国军棋 · 轮到你走棋", { body: `${room.name || room.code}：${message.text}`, tag: key });
+    activeNotifications.set(key, item);
+    item.onclick = () => { window.focus(); item.close(); activeNotifications.delete(key); };
+  }
+
   function renderChatPanel(container: HTMLElement, scope: string): void {
     const username = state.server.account?.username ?? "";
     const permission = chatPermission({
@@ -416,14 +451,19 @@ export function mountApp(options: AppOptions): DesktopApp {
     render();
   }
 
-  function requestNotificationPermission(): boolean {
+  async function requestNotificationPermission(): Promise<boolean> {
     if (typeof Notification === "undefined") { notice = "当前环境不支持系统通知"; render(); return false; }
     if (Notification.permission === "granted") return true;
-    void Notification.requestPermission().then((permission) => {
+    try {
+      const permission = await Notification.requestPermission();
       notice = permission === "granted" ? "通知权限已开启" : "通知权限未开启，请在系统设置中允许";
       render();
-    });
-    return false;
+      return permission === "granted";
+    } catch {
+      notice = "通知权限请求失败，请在系统设置中允许";
+      render();
+      return false;
+    }
   }
 
   function renderSettings(): void {
@@ -448,8 +488,14 @@ export function mountApp(options: AppOptions): DesktopApp {
         const value = option.key === "theme" ? (input.checked ? "light" : "dark")
           : option.key === "language" ? (input.checked ? "en" : "zh")
           : input.checked;
-        if (option.notification && input.checked && !requestNotificationPermission()) input.checked = false;
-        updatePreference(option.key, value as never);
+        void (async () => {
+          // 权限被拒绝或请求失败时不写入 true，复选框状态也一并回退。
+          if (option.notification && input.checked && !(await requestNotificationPermission())) {
+            input.checked = false;
+            return;
+          }
+          updatePreference(option.key, value as never);
+        })();
       };
       const label = el("label", "field");
       label.append(input, el("span", "field-label", option.label));
@@ -531,10 +577,13 @@ export function mountApp(options: AppOptions): DesktopApp {
     busy = true;
     render();
     Promise.resolve(task).then((value) => {
+      // 这里的 task 已包含服务端确认（走棋/开局/认输）；确认到达前 busy 不清空。
+      if (disposed) return;
       busy = false;
       success?.(value);
       render();
     }).catch((error) => {
+      if (disposed) return;
       busy = false;
       notice = normalizeError(error).message;
       render();
@@ -746,13 +795,13 @@ export function mountApp(options: AppOptions): DesktopApp {
     } else {
       card.append(el("p", "muted", "尚未收到该房间的权威快照，可继续等待或重新进入。"));
     }
-    const seatToken = readSeatSession(stores);
     const code = route.code;
+    const seatToken = readSeatSession(stores, code ?? undefined);
     if (seatToken && code) {
       card.append(action("继续对局", () => {
         busy = true;
         render();
-        void adapter.joinRoom(code, seatToken).then(() => { busy = false; render(); }).catch((error) => { busy = false; notice = normalizeError(error).message; render(); });
+        void adapter.joinRoom(code, { seatToken }).then(() => { busy = false; render(); }).catch((error) => { busy = false; notice = normalizeError(error).message; render(); });
       }, "action primary"));
     }
     if (code) {
@@ -835,11 +884,21 @@ export function mountApp(options: AppOptions): DesktopApp {
     try {
       await adapter.connect();
       if (stored) {
-        try { await adapter.refreshMe(); }
-        catch {
-          clearIdentity(stores);
-          setAccount(null);
-          state = applyEvent(state, { type: "auth-cleared" });
+        try {
+          const refreshed = await adapter.refreshMe();
+          if (refreshed) {
+            setAccount(refreshed);
+          } else {
+            // 服务端返回 null（401）表示身份已失效：清理本地身份并广播 auth-cleared。
+            clearIdentity(stores);
+            setAccount(null);
+            state = applyEvent(state, { type: "auth-cleared" });
+          }
+        } catch (error) {
+          // 只在此处保留网络/重连错误：令牌可能仍有效，等待下次重试；其他错误交外层提示。
+          const normalized = normalizeError(error);
+          if (normalized.kind !== "reconnect" && normalized.kind !== "service-unavailable") throw error;
+          notice = normalized.message;
         }
       }
     } catch (error) {
@@ -855,6 +914,7 @@ export function mountApp(options: AppOptions): DesktopApp {
     navigate,
     dispose: () => {
       disposed = true;
+      clearRetainedDrafts();
       unsubscribe();
       window.removeEventListener("popstate", onPopState);
       adapter.disconnect();

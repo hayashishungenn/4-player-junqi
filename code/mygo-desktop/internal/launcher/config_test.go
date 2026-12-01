@@ -65,6 +65,28 @@ func TestLoadConfigRejectsBadPorts(t *testing.T) {
 	}
 }
 
+func TestLoadConfigNormalizesPorts(t *testing.T) {
+	root := t.TempDir()
+	writeServerFixture(t, root)
+	cfg, err := LoadConfig(root, root, envMap(map[string]string{
+		"SIGUO_DESKTOP_PORT":          " 03107 ",
+		"SIGUO_DESKTOP_SHUTDOWN_PORT": "+3108",
+		"SIGUO_DESKTOP_DATA_DIR":      filepath.Join(root, "data"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != "3107" || cfg.ShutdownPort != "3108" ||
+		cfg.Origin != "http://127.0.0.1:3107" || cfg.WindowURL != "http://127.0.0.1:3107/" {
+		t.Fatalf("ports were not canonicalised: %+v", cfg)
+	}
+	for _, bad := range []string{"3107x", "+0", "-1", "3.14"} {
+		if ok := validPort(bad); ok {
+			t.Fatalf("validPort accepted %q", bad)
+		}
+	}
+}
+
 func TestLoadConfigTokenAndDevOverride(t *testing.T) {
 	root := t.TempDir()
 	writeServerFixture(t, root)
@@ -79,6 +101,9 @@ func TestLoadConfigTokenAndDevOverride(t *testing.T) {
 	if len(cfg.Token) != 64 {
 		t.Fatalf("token length = %d", len(cfg.Token))
 	}
+	if len(cfg.AdminKey) != 64 || cfg.AdminKey == cfg.Token {
+		t.Fatalf("admin key is not independent: %q", cfg.AdminKey)
+	}
 	if cfg.WindowURL != "http://127.0.0.1:5173/" || !cfg.SkipService {
 		t.Fatalf("dev override not applied: %+v", cfg)
 	}
@@ -92,15 +117,27 @@ func TestLoadConfigTokenAndDevOverride(t *testing.T) {
 	if err == nil {
 		t.Fatal("dev URL accepted without skip-service")
 	}
+	fixedToken := strings.Repeat("a", 40)
 	cfg2, err := LoadConfig(root, root, envMap(map[string]string{
 		"SIGUO_DESKTOP_DATA_DIR":       filepath.Join(root, "data"),
-		"SIGUO_DESKTOP_SHUTDOWN_TOKEN": "fixed-token",
+		"SIGUO_DESKTOP_SHUTDOWN_TOKEN": fixedToken,
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg2.Token != "fixed-token" {
+	if cfg2.Token != fixedToken {
 		t.Fatalf("token override = %q", cfg2.Token)
+	}
+	if cfg2.AdminKey == fixedToken || strings.Contains(cfg2.AdminKey, fixedToken) {
+		t.Fatalf("admin key derived from shutdown token: %q", cfg2.AdminKey)
+	}
+	for _, short := range []string{"fixed-token", strings.Repeat("b", 31)} {
+		if _, err := LoadConfig(root, root, envMap(map[string]string{
+			"SIGUO_DESKTOP_DATA_DIR":       filepath.Join(root, "data"),
+			"SIGUO_DESKTOP_SHUTDOWN_TOKEN": short,
+		})); err == nil {
+			t.Fatalf("short shutdown token accepted: %q", short)
+		}
 	}
 }
 

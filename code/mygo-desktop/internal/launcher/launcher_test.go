@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -184,6 +185,12 @@ const port = Number(process.env.PORT);
 const pidFile = process.env.PID_FILE;
 const mode = process.env.FIXTURE_MODE || 'ready';
 fs.writeFileSync(pidFile, String(process.pid));
+fs.writeFileSync(pidFile + '.env', JSON.stringify({
+  adminKey: process.env.ADMIN_KEY || '',
+  tlsCert: process.env.SIGUO_TLS_CERT || '',
+  tlsKey: process.env.SIGUO_TLS_KEY || '',
+  trustProxy: process.env.TRUST_PROXY || ''
+}));
 if (mode === 'early-exit') process.exit(7);
 if (mode === 'ready' || mode === 'no-health' || mode === 'ignore-sigint') {
   http.createServer((req, res) => {
@@ -232,6 +239,7 @@ func fixtureConfig(t *testing.T, mode string) (Config, string) {
 		Port:         port,
 		ShutdownPort: shutdownPort,
 		Token:        "fixture-token",
+		AdminKey:     "fixture-admin-key",
 		ServerDir:    serverDir,
 		DataDir:      dataDir,
 		Origin:       "http://127.0.0.1:" + port,
@@ -267,8 +275,9 @@ func TestStartRejectsOccupiedPort(t *testing.T) {
 	if err := l.Start(); err == nil || !strings.Contains(err.Error(), "已被占用") {
 		t.Fatalf("start error = %v", err)
 	}
-	if s := l.Status(); s.PID != 0 || s.Ready {
-		t.Fatalf("occupied port spawned child: %+v", s)
+	if s := l.Status(); s.State != StateFailed || !strings.Contains(s.Error, "已被占用") ||
+		s.PID != 0 || s.Ready || s.StopResult != "" {
+		t.Fatalf("occupied port failure status = %+v", s)
 	}
 }
 
@@ -306,9 +315,17 @@ func TestStartTimesOutWithoutHealth(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "未就绪") {
 		t.Fatalf("timeout error = %v", err)
 	}
-	if s := l.Status(); s.State != StateFailed || s.Ready {
+	// 终态失败会异步回收仍活着的子进程，因此状态可能已进入停止流程。
+	s := waitState(t, l, StateStopped)
+	if s.Ready || s.Error == "" {
 		t.Fatalf("timeout status = %+v", s)
 	}
+	// 失败回收后子进程不应继续占用服务端口。
+	ln, err := net.Listen("tcp", "127.0.0.1:"+cfg.Port)
+	if err != nil {
+		t.Fatalf("failed child still holds service port: %v", err)
+	}
+	_ = ln.Close()
 }
 
 func TestStartRequiresOwnedChildAndHealth(t *testing.T) {
@@ -417,5 +434,121 @@ func TestStopRecordsTimeoutKillSeparately(t *testing.T) {
 	l.Stop()
 	if l.Status().StopResult != "timeout-killed" {
 		t.Fatal("second Stop changed forced stop result")
+	}
+}
+
+func TestRequestShutdownChecksIdentityAndStatus(t *testing.T) {
+	var shutdownCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Shutdown-Token") != "token" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/identity":
+			if r.Method != http.MethodGet {
+				t.Errorf("identity method = %s", r.Method)
+			}
+			_, _ = w.Write([]byte(`{"pid":4242,"servicePort":"3107","serviceBound":true}`))
+		case "/shutdown":
+			if r.Method != http.MethodPost {
+				t.Errorf("shutdown method = %s", r.Method)
+			}
+			shutdownCalls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Port:         "3107",
+		ShutdownPort: strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port),
+		Token:        "token",
+	}
+	l := New(cfg)
+	if got := l.requestShutdown(4243); got != "shutdown-identity-failed" {
+		t.Fatalf("foreign pid result = %q", got)
+	}
+	if shutdownCalls != 0 {
+		t.Fatal("shutdown endpoint was called for a foreign pid")
+	}
+	if got := l.requestShutdown(4242); got != "shutdown-status-503" {
+		t.Fatalf("non-200 shutdown result = %q", got)
+	}
+	if shutdownCalls != 1 {
+		t.Fatalf("shutdown calls = %d, want 1", shutdownCalls)
+	}
+}
+
+func TestCancelStartBeforeSpawnLeavesStoppedState(t *testing.T) {
+	cfg, _ := fixtureConfig(t, "ready")
+	l := New(cfg)
+	l.startHook = func() { l.CancelStart() }
+	if err := l.Start(); err == nil {
+		t.Fatal("canceled Start reported success")
+	}
+	s := l.Status()
+	if s.State != StateStopped || s.StopResult != "canceled" || s.Ready {
+		t.Fatalf("canceled status = %+v", s)
+	}
+}
+
+func TestCancelStartAfterSpawnReapsChild(t *testing.T) {
+	cfg, _ := fixtureConfig(t, "ready")
+	l := New(cfg)
+	l.spawnedHook = func() error {
+		l.CancelStart()
+		return errors.New("canceled by test")
+	}
+	if err := l.Start(); err == nil {
+		t.Fatal("canceled Start reported success")
+	}
+	s := l.Status()
+	if s.State != StateStopped || s.StopResult != "canceled" || s.Ready {
+		t.Fatalf("canceled status = %+v", s)
+	}
+	select {
+	case <-l.done:
+	default:
+		t.Fatal("canceled child was not reaped")
+	}
+}
+
+func TestChildEnvUsesIndependentAdminKeyAndDropsProxyVars(t *testing.T) {
+	cfg, pidFile := fixtureConfig(t, "ready")
+	t.Setenv("SIGUO_TLS_CERT", "C:\\parent\\cert.pem")
+	t.Setenv("SIGUO_TLS_KEY", "C:\\parent\\key.pem")
+	t.Setenv("TRUST_PROXY", "1")
+	t.Setenv("ADMIN_KEY", "parent-admin")
+	l := New(cfg)
+	defer l.Stop()
+	if err := l.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := l.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(pidFile + ".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childEnv struct {
+		AdminKey   string `json:"adminKey"`
+		TLSCert    string `json:"tlsCert"`
+		TLSKey     string `json:"tlsKey"`
+		TrustProxy string `json:"trustProxy"`
+	}
+	if err := json.Unmarshal(content, &childEnv); err != nil {
+		t.Fatalf("env snapshot = %q: %v", content, err)
+	}
+	if childEnv.AdminKey != cfg.AdminKey || childEnv.AdminKey == cfg.Token {
+		t.Fatalf("child admin key = %q, cfg = %+v", childEnv.AdminKey, cfg)
+	}
+	if childEnv.TLSCert != "" || childEnv.TLSKey != "" || childEnv.TrustProxy != "" {
+		t.Fatalf("parent TLS/proxy env leaked: %+v", childEnv)
 	}
 }

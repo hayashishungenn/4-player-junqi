@@ -53,11 +53,25 @@ func (d *Desktop) Retry() bool {
 		log.Printf("[desktop] retry failed: %v", err)
 		return false
 	}
+	select {
+	case <-quit:
+		// 重试期间用户已关闭窗口：刚启动的子进程必须一并回收。
+		d.launcher.Stop()
+		return false
+	default:
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := d.launcher.WaitReady(ctx); err != nil {
 		log.Printf("[desktop] retry not ready: %v", err)
 		return false
+	}
+	select {
+	case <-quit:
+		// 等待就绪期间也可能收到退出请求，此时不再导航窗口。
+		d.launcher.Stop()
+		return false
+	default:
 	}
 	if win != nil {
 		win.Page().LoadURL(d.cfg.WindowURL)
@@ -67,6 +81,8 @@ func (d *Desktop) Retry() bool {
 
 func (d *Desktop) requestQuit() {
 	d.quitOnce.Do(func() { close(d.quit) })
+	// 先取消可能仍在进行的 Start，避免 Stop 之后又冒出新子进程。
+	d.launcher.CancelStart()
 	d.launcher.Stop()
 }
 
@@ -78,9 +94,17 @@ func (d *Desktop) setWindow(win *mygo.Window) {
 
 func safeError(err error, cfg launcher.Config) string {
 	message := err.Error()
-	message = strings.ReplaceAll(message, cfg.DataDir, "<数据目录>")
-	message = strings.ReplaceAll(message, cfg.ServerDir, "<服务目录>")
-	message = strings.ReplaceAll(message, cfg.AdapterPath, "<适配器>")
+	// strings.ReplaceAll(path, "", ...) duplicates every rune; an unset config
+	// path must never leak into the error page as mangled text.
+	for _, private := range []string{cfg.DataDir, cfg.ServerDir, cfg.AdapterPath} {
+		// 相对路径（如 "."）会在普通诊断文本里到处匹配，只脱敏绝对路径；
+		// 同时接受 Unix 风格的前导 "/" 以便跨平台测试与容器部署。
+		absolute := filepath.IsAbs(private) || strings.HasPrefix(private, "/")
+		if private == "" || !absolute {
+			continue
+		}
+		message = strings.ReplaceAll(message, private, "<私有路径>")
+	}
 	return html.EscapeString(message)
 }
 
@@ -94,7 +118,7 @@ func showError(win *mygo.Window, title string, err error, cfg launcher.Config) {
 		`button{font:inherit;padding:.6rem 1rem;border-radius:8px;border:0;background:#e3b341;color:#111;cursor:pointer;margin-right:.5rem}` +
 		`.secondary{background:#31353d;color:#e8eaed}` +
 		`</style></head><body><main><h1>` + html.EscapeString(title) +
-		`</h1><p>桌面客户端没有启动隔离服务，未触碰线上服务。</p><pre>` + safeError(err, cfg) +
+		`</h1><p>隔离服务未就绪，已停止或正在停止。</p><pre>` + safeError(err, cfg) +
 		`</pre><button id="retry">重试</button><button id="close" class="secondary">关闭窗口</button>` +
 		`<script>` +
 		`document.getElementById('retry').addEventListener('click',async()=>{` +

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,6 +110,16 @@ type Launcher struct {
 	exitCode   int
 	stopResult string
 	stopping   bool
+
+	// startInFlight lets CancelStart distinguish an in-progress Start from a
+	// previous, already finished attempt. startCanceled is consumed by Start's
+	// checks immediately before and after cmd.Start().
+	startInFlight bool
+	startCanceled bool
+
+	// 测试钩子挂在实例上，避免并发测试之间互相覆盖全局 seam。
+	startHook   func()
+	spawnedHook func() error
 }
 
 func New(cfg Config) *Launcher {
@@ -157,6 +168,18 @@ func (l *Launcher) setError(message string) {
 	log.Printf("[desktop] %s", message)
 }
 
+// failStart records a preflight failure as a terminal state, so callers never
+// see a "new"/"starting" status for a Start that never spawned a child.
+func (l *Launcher) failStart(err error) error {
+	l.mu.Lock()
+	l.state = StateFailed
+	l.lastError = err.Error()
+	l.stopResult = ""
+	l.mu.Unlock()
+	log.Printf("[desktop] %s", err)
+	return err
+}
+
 func checkPort(port string) error {
 	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
 	if err != nil {
@@ -176,6 +199,26 @@ func (l *Launcher) Start() error {
 	}
 	l.mu.Unlock()
 
+	l.mu.Lock()
+	if l.startCanceled {
+		l.startCanceled = false
+		l.startInFlight = false
+		l.mu.Unlock()
+		return fmt.Errorf("服务启动已取消")
+	}
+	l.startCanceled = false
+	l.startInFlight = true
+	l.stopping = false
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.startInFlight = false
+		// CancelStart 可能在最后一次取消检查之后才落地；不能让它的标记泄漏到
+		// 下一次 Start/Restart，否则新的合法启动会在 preflight 被误判为已取消。
+		l.startCanceled = false
+		l.mu.Unlock()
+	}()
+
 	if l.cfg.SkipService {
 		l.mu.Lock()
 		l.generation++
@@ -189,44 +232,53 @@ func (l *Launcher) Start() error {
 	}
 
 	if err := l.cfg.PrepareAdapter(); err != nil {
-		return err
+		return l.failStart(err)
 	}
 	// The built UI is embedded in this executable and materialised in the
 	// private data dir. The adapter only overrides document/assets routes, so
 	// /api, /secure.js and /socket.io keep their original same-origin path.
 	if err := desktopfrontend.Ensure(l.cfg.FrontendDir); err != nil {
-		return fmt.Errorf("准备内置前端失败: %w", err)
+		return l.failStart(fmt.Errorf("准备内置前端失败: %w", err))
 	}
 	for _, dir := range []string{"data", "history", "pictures", "avatars"} {
 		if err := os.MkdirAll(filepath.Join(l.cfg.DataDir, dir), 0o700); err != nil {
-			return fmt.Errorf("创建隔离目录失败: %w", err)
+			return l.failStart(fmt.Errorf("创建隔离目录失败: %w", err))
 		}
 	}
 	if err := checkPort(l.cfg.Port); err != nil {
-		return err
+		return l.failStart(err)
 	}
 	if err := checkPort(l.cfg.ShutdownPort); err != nil {
-		return err
+		return l.failStart(err)
 	}
 	if _, err := os.Stat(filepath.Join(l.cfg.ServerDir, "server", "server.js")); err != nil {
-		return fmt.Errorf("缺少服务入口: %w", err)
+		return l.failStart(fmt.Errorf("缺少服务入口: %w", err))
 	}
 	if _, err := os.Stat(l.cfg.AdapterPath); err != nil {
-		return fmt.Errorf("缺少适配器: %w", err)
+		return l.failStart(fmt.Errorf("缺少适配器: %w", err))
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {
-		return fmt.Errorf("PATH 中找不到 node: %w", err)
+		return l.failStart(fmt.Errorf("PATH 中找不到 node: %w", err))
 	}
 
 	logPath := filepath.Join(l.cfg.DataDir, "service.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("打开服务日志失败: %w", err)
+		return l.failStart(fmt.Errorf("打开服务日志失败: %w", err))
 	}
 	cmd := exec.Command(node, "-r", l.cfg.AdapterPath, "server/server.js")
 	cmd.Dir = l.cfg.ServerDir
-	cmd.Env = append(os.Environ(),
+	// 父进程的 TLS 证书路径与代理开关不能渗进隔离服务，显式剔除后再注入自有变量。
+	env := make([]string, 0, len(os.Environ())+14)
+	for _, entry := range os.Environ() {
+		key, _, found := strings.Cut(entry, "=")
+		if found && (key == "SIGUO_TLS_CERT" || key == "SIGUO_TLS_KEY" || key == "TRUST_PROXY") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd.Env = append(env,
 		"PORT="+l.cfg.Port,
 		"SIGUO_DATA_DIR="+filepath.Join(l.cfg.DataDir, "data"),
 		"ACCOUNTS_FILE="+filepath.Join(l.cfg.DataDir, "data", "accounts.json"),
@@ -235,7 +287,7 @@ func (l *Launcher) Start() error {
 		"SIGUO_PICTURES_DIR="+filepath.Join(l.cfg.DataDir, "pictures"),
 		"SIGUO_AVATARS_DIR="+filepath.Join(l.cfg.DataDir, "avatars"),
 		"SIGUO_PROGRAMS_FILE="+filepath.Join(l.cfg.DataDir, "data", "bot-programs.json"),
-		"ADMIN_KEY="+l.cfg.Token+"-isolated-admin-key",
+		"ADMIN_KEY="+l.cfg.AdminKey,
 		"ALLOWED_ORIGINS="+l.cfg.Origin,
 		"SIGUO_DESKTOP_FRONTEND_DIR="+l.cfg.FrontendDir,
 		"SIGUO_DESKTOP_ADAPTER=1",
@@ -244,10 +296,35 @@ func (l *Launcher) Start() error {
 	)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	if l.startHook != nil {
+		l.startHook()
+	}
+	l.mu.Lock()
+	if l.startCanceled {
+		l.startCanceled = false
+		l.mu.Unlock()
+		logFile.Close()
+		return fmt.Errorf("服务启动已取消")
+	}
+	l.mu.Unlock()
 	if err := cmd.Start(); err != nil {
 		logFile.Close()
-		return fmt.Errorf("启动服务失败: %w", err)
+		return l.failStart(fmt.Errorf("启动服务失败: %w", err))
 	}
+
+	// A cancellation that landed while the OS was spawning the child must still
+	// be honoured: otherwise the process survives the canceled request and can
+	// later be mistaken for a healthy service.
+	l.mu.Lock()
+	if l.startCanceled {
+		l.startCanceled = false
+		l.mu.Unlock()
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		logFile.Close()
+		return fmt.Errorf("服务启动已取消")
+	}
+	l.mu.Unlock()
 
 	l.mu.Lock()
 	l.generation++
@@ -286,6 +363,11 @@ func (l *Launcher) Start() error {
 		close(done)
 	}()
 	go l.pollReady(gen, done)
+	if l.spawnedHook != nil {
+		if err := l.spawnedHook(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -335,23 +417,30 @@ func (l *Launcher) pid() int {
 	return l.cmd.Process.Pid
 }
 
+// signalReadyLocked closes the current readiness channel exactly once.
+// The caller must hold l.mu.
+func (l *Launcher) signalReadyLocked() {
+	if l.readyDone != nil {
+		select {
+		case <-l.readyDone:
+		default:
+			close(l.readyDone)
+		}
+	}
+}
+
 func (l *Launcher) finishReady(gen uint64, err error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.generation != gen {
+		l.mu.Unlock()
 		return
 	}
 	// Stopping/stopping states are newer than any readiness probe. A late error
 	// must not turn a deliberate shutdown into "service exited early".
 	if l.stopping || l.state == StateStopping || l.state == StateStopped {
 		l.readyErr = fmt.Errorf("服务已停止，忽略迟到的就绪结果")
-		if l.readyDone != nil {
-			select {
-			case <-l.readyDone:
-			default:
-				close(l.readyDone)
-			}
-		}
+		l.signalReadyLocked()
+		l.mu.Unlock()
 		return
 	}
 	// A child that exited, or a retry that moved the state on, must never be
@@ -359,28 +448,35 @@ func (l *Launcher) finishReady(gen uint64, err error) {
 	// state, but make WaitReady report the discarded result.
 	if err == nil && l.state != StateStarting {
 		l.readyErr = fmt.Errorf("服务状态已变为 %s，忽略迟到的就绪结果", l.state)
-		if l.readyDone != nil {
-			select {
-			case <-l.readyDone:
-			default:
-				close(l.readyDone)
-			}
-		}
+		l.signalReadyLocked()
+		l.mu.Unlock()
 		return
 	}
 	l.readyErr = err
+	reclaim := false
 	if err != nil {
 		l.lastError = err.Error()
 		l.state = StateFailed
+		// 终态失败时子进程可能仍活着；在锁外异步回收，避免阻塞就绪通知。
+		// 没有子进程（或子进程已退出）时无需再 Stop。
+		reclaim = l.cmd != nil && l.cmd.Process != nil
+		if reclaim && l.done != nil {
+			select {
+			case <-l.done:
+				reclaim = false
+			default:
+			}
+		}
 	} else {
 		l.state = StateReady
 	}
-	if l.readyDone != nil {
-		select {
-		case <-l.readyDone:
-		default:
-			close(l.readyDone)
-		}
+	l.signalReadyLocked()
+	l.mu.Unlock()
+	if reclaim {
+		go func() {
+			l.CancelStart()
+			l.Stop()
+		}()
 	}
 }
 
@@ -405,6 +501,13 @@ func (l *Launcher) WaitReady(ctx context.Context) error {
 // to exit. A forced kill is recorded separately and never called "graceful".
 func (l *Launcher) Stop() {
 	l.mu.Lock()
+	// Stop 与尚未结束的 Start 并发时必须一并取消后者，避免 Stop 返回后
+	// 又冒出一个子进程；此时也唤醒可能正在等待就绪的调用方。
+	if l.startInFlight {
+		l.startCanceled = true
+		l.readyErr = fmt.Errorf("服务已停止，忽略迟到的就绪结果")
+		l.signalReadyLocked()
+	}
 	if l.stopping || l.state == StateStopped || l.stopResult != "" {
 		l.mu.Unlock()
 		return
@@ -422,25 +525,14 @@ func (l *Launcher) Stop() {
 	l.state = StateStopping
 	l.mu.Unlock()
 
-	result := "graceful"
-	url := "http://127.0.0.1:" + l.cfg.ShutdownPort + "/shutdown"
-	req, err := http.NewRequest(http.MethodPost, url, nil)
-	if err != nil {
-		result = "shutdown-request-failed"
-	} else {
-		req.Header.Set("X-Shutdown-Token", l.cfg.Token)
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
-		if err != nil {
-			result = "shutdown-request-failed"
-			log.Printf("[desktop] shutdown request failed: %v", err)
-		} else {
-			resp.Body.Close()
-		}
-	}
+	// 身份探测失败可能是短暂的（事件循环忙、连接重置），不代表子进程已失去
+	// 优雅落盘的机会；保留完整宽限期，避免 SIGKILL 打断存档。
+	result := l.requestShutdown(cmd.Process.Pid)
+	waitTimeout := 5 * time.Second
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(waitTimeout):
 		result = "timeout-killed"
 		_ = cmd.Process.Kill()
 		select {
@@ -462,6 +554,65 @@ func (l *Launcher) Stop() {
 		logFile.Close()
 	}
 	log.Printf("[desktop] child exited: %s", result)
+}
+
+// requestShutdown re-verifies the shutdown listener's ownership before POSTing.
+// The start-time port check is only a preflight, not a proof of identity.
+func (l *Launcher) requestShutdown(pid int) string {
+	base := "http://127.0.0.1:" + l.cfg.ShutdownPort
+	if err := checkIdentity(base+"/identity", l.cfg.Token, pid, l.cfg.Port); err != nil {
+		log.Printf("[desktop] shutdown identity check failed: %v", err)
+		return "shutdown-identity-failed"
+	}
+	req, err := http.NewRequest(http.MethodPost, base+"/shutdown", nil)
+	if err != nil {
+		return "shutdown-request-failed"
+	}
+	req.Header.Set("X-Shutdown-Token", l.cfg.Token)
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		log.Printf("[desktop] shutdown request failed: %v", err)
+		return "shutdown-request-failed"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[desktop] shutdown status=%d", resp.StatusCode)
+		return fmt.Sprintf("shutdown-status-%d", resp.StatusCode)
+	}
+	return "graceful"
+}
+
+// CancelStart aborts an in-flight Start and reaps any child that was already
+// spawned. It never touches a service that finished starting: use Stop for that.
+func (l *Launcher) CancelStart() {
+	l.mu.Lock()
+	if !l.startInFlight {
+		l.mu.Unlock()
+		return
+	}
+	l.startCanceled = true
+	l.state = StateStopped
+	l.stopResult = "canceled"
+	l.lastError = "启动已取消"
+	l.stopping = true
+	l.readyErr = fmt.Errorf("启动已取消")
+	l.signalReadyLocked()
+	cmd, done, logFile := l.cmd, l.done, l.logFile
+	l.mu.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			log.Printf("[desktop] canceled child did not exit within 2s")
+		}
+	}
+	if logFile != nil {
+		logFile.Close()
+	}
 }
 
 // Restart is the single retry path used by the error page. It always stops the

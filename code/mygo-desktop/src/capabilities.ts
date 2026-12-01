@@ -60,7 +60,7 @@ export function deriveCapabilities(room: RoomDto | null, connectionStatus: strin
     loadLayout: fixedSetup && room.layouts.length > 0,
     deleteLayout: setup && !!me && room.layouts.length > 0,
     ready: setup && !!me && !room.spectator,
-    start: hostLike && setup && (landlordCalling ? full : allReady),
+    start: hostLike && setup && !landlordCalling && allReady,
     claimLandlord: !!me && !room.spectator && landlordCalling,
     move: playing && !!me && !room.spectator && !me.eliminated && room.turn === room.viewerSeat,
     undo: playing && room.canUndo,

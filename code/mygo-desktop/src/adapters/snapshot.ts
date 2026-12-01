@@ -144,11 +144,12 @@ export class SnapshotAdapter implements ApplicationApi {
     return code;
   }
 
-  async joinRoom(code: string, authToken?: string): Promise<void> {
+  async joinRoom(code: string, opts: { authToken?: string; seatToken?: string } = {}): Promise<void> {
     const normalized = code.trim().toUpperCase();
     if (!/^[A-Z0-9]{6}$/.test(normalized)) throw new AppError("invalid-input", "请输入六位房间码");
-    this.act(`join-room:${normalized}:${authToken ? "token" : "none"}`);
-    this.push({ type: "session", roomCode: normalized, connectionId: this.connectionId, data: { code: normalized, token: authToken ?? "synthetic-seat", seat: "north" } });
+    const seatToken = opts.seatToken ?? "synthetic-seat";
+    this.act(`join-room:${normalized}:${opts.authToken || seatToken ? "token" : "none"}`);
+    this.push({ type: "session", roomCode: normalized, connectionId: this.connectionId, data: { code: normalized, token: seatToken, seat: "north" } });
   }
 
   async watchRoom(code: string): Promise<void> {

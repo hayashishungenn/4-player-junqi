@@ -36,7 +36,9 @@ export interface NodeTransport {
 interface Waiter {
   match: (event: AppEvent) => boolean;
   resolve: (event: AppEvent) => void;
+  reject: (error: AppError) => void;
   timer: ReturnType<typeof setTimeout>;
+  settled: boolean;
 }
 
 const EVENT_MAP: Record<string, (args: unknown[]) => AppEvent | null> = {
@@ -74,6 +76,7 @@ export class NodeAdapter implements ApplicationApi {
   private socket: SocketLike | null = null;
   private account: AccountDto | null = null;
   private chatCache: Record<string, ChatMessageDto[]> = {};
+  private lastRoom: RoomDto | null = null;
   readonly scope = new ScopeRegistry();
 
   constructor(transport: NodeTransport) {
@@ -92,33 +95,55 @@ export class NodeAdapter implements ApplicationApi {
     }
   }
 
+  /** 每个 waiter 只能结算一次；超时、成功、失败与取消共用同一条清理路径。 */
+  private settleWaiter(waiter: Waiter, settle: () => void): void {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    this.waiters.delete(waiter);
+    settle();
+  }
+
   private publish(event: AppEvent): void {
-    for (const waiter of Array.from(this.waiters)) {
-      if (waiter.match(event)) {
-        clearTimeout(waiter.timer);
-        this.waiters.delete(waiter);
-        waiter.resolve(event);
+    if (event.type === "session" && event.data.code !== this.lastRoom?.code) this.lastRoom = null;
+    // 断线时保留最后一份权威快照作为后续动作的基线；否则重连后的首帧会被
+    // 当成新状态，把服务端拒绝的操作误报为成功。只有会话终止/换房才清空。
+    if (event.type === "terminal") this.lastRoom = null;
+    if (event.type === "room-state") this.lastRoom = event.data;
+    if (event.type === "game-error" || event.type === "terminal") {
+      // 服务端明确拒绝或会话终止时，与所有在途确认竞速并让调用方收到失败。
+      const error = event.type === "game-error"
+        ? normalizeError(event.message)
+        : new AppError("room-closed", "会话已终止", true);
+      for (const waiter of Array.from(this.waiters)) this.settleWaiter(waiter, () => waiter.reject(error));
+    } else {
+      for (const waiter of Array.from(this.waiters)) {
+        if (waiter.match(event)) this.settleWaiter(waiter, () => waiter.resolve(event));
       }
     }
     for (const listener of this.listeners) listener(event);
   }
 
-  private waitFor(match: (event: AppEvent) => boolean, timeoutMs = 8000): Promise<AppEvent> {
+  /** 先登记 waiter 再发送，确保同步到达的确认/错误不会错过。 */
+  private waitFor(match: (event: AppEvent) => boolean, timeoutMs = 8000, send?: () => void): Promise<AppEvent> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.waiters.delete(waiter);
-        reject(new AppError("unconfirmed", "等待服务端确认超时", true));
-      }, timeoutMs);
-      const waiter: Waiter = { match, resolve, timer };
+      const waiter: Waiter = {
+        match, resolve, reject, settled: false,
+        timer: setTimeout(() => {
+          this.settleWaiter(waiter, () => reject(new AppError("unconfirmed", "等待服务端确认超时", true)));
+        }, timeoutMs),
+      };
       this.waiters.add(waiter);
+      if (send) {
+        try { send(); }
+        catch (error) { this.settleWaiter(waiter, () => waiter.reject(normalizeError(error))); }
+      }
     });
   }
 
   private cancelWaiters(): void {
     for (const waiter of Array.from(this.waiters)) {
-      clearTimeout(waiter.timer);
-      this.waiters.delete(waiter);
-      waiter.resolve({ type: "game-error", message: "会话已变更，等待已取消" });
+      this.settleWaiter(waiter, () => waiter.reject(new AppError("reconnect", "会话已变更，等待已取消", true)));
     }
   }
 
@@ -151,7 +176,8 @@ export class NodeAdapter implements ApplicationApi {
     if (this.socket?.connected) return;
     this.publish({ type: "connection", data: { status: "connecting" } });
     this.unbindSocketListeners();
-    const socket = this.transport.createSocket();
+    // secureSocket() 自带重连定时器：重试时复用同一实例，避免叠加旧连接。
+    const socket = this.socket ?? this.transport.createSocket();
     this.socket = socket;
     this.bindSocket(socket, "connect", () => {
       this.scope.invalidate();
@@ -283,7 +309,11 @@ export class NodeAdapter implements ApplicationApi {
       this.account = account;
       return account;
     } catch (error) {
-      if (error instanceof AppError && error.kind === "unauthorized") return null;
+      // 401 表示令牌已失效：先清空适配器身份，再由调用方清理持久化状态。
+      if (error instanceof AppError && error.kind === "unauthorized") {
+        this.account = null;
+        return null;
+      }
       throw error;
     }
   }
@@ -301,30 +331,46 @@ export class NodeAdapter implements ApplicationApi {
   }
 
   async createRoom(input: CreateRoomInput): Promise<string> {
-    const sessionWait = this.waitFor((event) => event.type === "session" && Boolean(event.data.code));
-    this.emit("create-room", {
-      authToken: this.account?.token,
-      name: input.name ?? "",
-      capacity: input.capacity,
-      mode: input.mode,
-      visibility: input.visibility,
-    });
-    const event = await sessionWait;
+    const event = await this.waitFor(
+      (event) => event.type === "session" && Boolean(event.data.code),
+      8000,
+      () => this.emit("create-room", {
+        authToken: this.account?.token,
+        name: input.name ?? "",
+        capacity: input.capacity,
+        mode: input.mode,
+        visibility: input.visibility,
+      }),
+    );
     return event.type === "session" ? (event.data.code ?? "") : "";
   }
 
-  async joinRoom(code: string, authToken?: string): Promise<void> {
+  async joinRoom(code: string, opts: { authToken?: string; seatToken?: string } = {}): Promise<void> {
     const normalized = code.trim().toUpperCase();
     if (!/^[A-Z0-9]{6}$/.test(normalized)) throw new AppError("invalid-input", "请输入六位房间码");
-    this.emit("join-room", { code: normalized, authToken: authToken ?? this.account?.token });
+    // 服务端通过 session 确认进场；game-error/terminal 会让等待立即 reject。
+    await this.waitFor(
+      (event) => event.type === "session" && event.data.code?.toUpperCase() === normalized,
+      8000,
+      () => this.emit("join-room", {
+        code: normalized,
+        authToken: opts.authToken ?? this.account?.token,
+        ...(opts.seatToken ? { token: opts.seatToken } : {}),
+      }),
+    );
   }
 
   async watchRoom(code: string): Promise<void> {
     const normalized = code.trim().toUpperCase();
     if (!/^[A-Z0-9]{6}$/.test(normalized)) throw new AppError("invalid-input", "请输入六位房间码");
-    this.emit("watch-room", { code: normalized, authToken: this.account?.token });
+    await this.waitFor(
+      (event) => event.type === "session" && event.data.code?.toUpperCase() === normalized,
+      8000,
+      () => this.emit("watch-room", { code: normalized, authToken: this.account?.token }),
+    );
   }
 
+  // 以下方法服务端没有逐项 ack：仅发送，不代表成功；失败由 game-error/terminal 事件提示。
   async takeSeat(seat: Seat): Promise<void> { this.emit("take-seat", { seat }); }
   async leaveSeat(): Promise<void> { this.emit("leave-seat"); }
   async leaveRoom(): Promise<void> { this.emit("leave-room"); }
@@ -336,7 +382,16 @@ export class NodeAdapter implements ApplicationApi {
   async randomizeSetup(): Promise<void> { this.emit("randomize-setup"); }
   async mirrorSetup(): Promise<void> { this.emit("mirror-setup"); }
   async toggleReady(): Promise<void> { this.emit("toggle-ready"); }
-  async startGame(): Promise<void> { this.emit("start-game"); }
+  // 开局以房间状态进入 playing（或斗地主抢地主阶段）作为服务端确认。
+  async startGame(): Promise<void> {
+    const before = this.lastRoom;
+    await this.waitFor((event) => {
+      if (event.type !== "room-state") return false;
+      const room = event.data;
+      if (before && room.code !== before.code) return false;
+      return room.phase === "playing" || room.landlordCalling;
+    }, 8000, () => this.emit("start-game"));
+  }
   async claimLandlord(): Promise<void> { this.emit("claim-landlord"); }
   async kickMember(member: { name?: string; seat?: Seat; memberId?: string }): Promise<void> { this.emit("kick-member", member); }
   async closeRoom(): Promise<void> { this.emit("close-room"); }
@@ -351,9 +406,34 @@ export class NodeAdapter implements ApplicationApi {
       body: "{}",
     });
   }
-  async move(from: string, to: string): Promise<void> { this.emit("move", { from, to }); }
+  // 走棋以服务端回推的 room-state（着法号或最后一步变化）作为确认。
+  async move(from: string, to: string): Promise<void> {
+    const before = this.lastRoom;
+    await this.waitFor((event) => {
+      if (event.type !== "room-state") return false;
+      const room = event.data;
+      // 没有权威基线时绝不把任意 room-state 当成确认：断线重连后的首帧属于
+      // 旧局面，接受它会把服务端拒绝的操作误报为成功。
+      if (!before || room.code !== before.code) return false;
+      const last = room.lastMove;
+      if (last?.from !== from || last.to !== to) return false;
+      return before.ply !== room.ply || before.lastMove?.from !== last.from || before.lastMove?.to !== last.to;
+    }, 8000, () => this.emit("move", { from, to }));
+  }
   async undo(): Promise<void> { this.emit("undo-move"); }
-  async resign(): Promise<void> { this.emit("resign"); }
+  // 认输以服务端回推的 room-state（新增淘汰、结束或胜者变化）作为确认。
+  async resign(): Promise<void> {
+    const before = this.lastRoom;
+    const eliminated = (room: RoomDto): number => room.players.filter((player) => player.eliminated).length;
+    await this.waitFor((event) => {
+      if (event.type !== "room-state") return false;
+      const room = event.data;
+      if (!before || room.code !== before.code) return false;
+      return eliminated(room) > eliminated(before)
+        || (room.phase === "finished" && before.phase !== "finished")
+        || room.winner !== before.winner;
+    }, 8000, () => this.emit("resign"));
+  }
   async drawVote(accept: boolean, offerId?: string): Promise<void> {
     this.emit("draw-vote", offerId ? { accept, offerId } : { accept });
   }

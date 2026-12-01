@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"mygo-desktop/internal/privatefile"
 )
 
 //go:embed all:embedded
@@ -60,6 +62,6 @@ func Ensure(dir string) error {
 		if info != nil && info.Mode().Perm()&0o100 != 0 {
 			mode = 0o700
 		}
-		return os.WriteFile(target, data, mode)
+		return privatefile.Write(target, data, mode)
 	})
 }

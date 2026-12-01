@@ -27,7 +27,7 @@ export interface ApplicationApi {
   refreshMe(): Promise<AccountDto | null>;
   fetchLobby(): Promise<RoomSummaryDto[]>;
   createRoom(input: CreateRoomInput): Promise<string>;
-  joinRoom(code: string, authToken?: string): Promise<void>;
+  joinRoom(code: string, opts?: { authToken?: string; seatToken?: string }): Promise<void>;
   watchRoom?(code: string): Promise<void>;
   fetchRatings?(kind: "human" | "bot"): Promise<RatingEntryDto[]>;
   fetchAnnouncements?(): Promise<ChatMessageDto[]>;

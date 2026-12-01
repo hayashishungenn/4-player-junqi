@@ -59,6 +59,9 @@ export interface ChatViewOptions {
 
 export interface ChatViewHandle {
   element: HTMLElement;
+  readonly scope: string;
+  /** 增量追加新消息，不重建输入框，从而保留草稿、焦点与光标。 */
+  updateMessages(messages: readonly ChatMessageDto[]): void;
   destroy(): void;
 }
 
@@ -66,6 +69,26 @@ interface ImageDraft {
   file: File;
   url: string;
   row: HTMLElement;
+}
+
+/** destroy 时未发送的图片草稿由这里暂存，object URL 继续属于草稿，不提前撤销。 */
+const retainedDrafts = new Map<string, ImageDraft[]>();
+
+export function clearRetainedDrafts(scope?: string): void {
+  for (const [key, drafts] of Array.from(retainedDrafts)) {
+    if (scope && key !== scope) continue;
+    for (const draft of drafts) URL.revokeObjectURL(draft.url);
+    retainedDrafts.delete(key);
+  }
+}
+
+function messageId(message: ChatMessageDto): string {
+  // 撤回只改 text/recalled，id 不变；行必须按稳定 id 对账，否则同一条消息会出现两行。
+  return message.id || `${message.name}:${message.time}`;
+}
+
+function messageKey(message: ChatMessageDto): string {
+  return `${message.id || `${message.name}:${message.time}:${message.text}`}|${message.recalled ? "r" : "a"}`;
 }
 
 function createButton(label: string, className: string, title = ""): HTMLButtonElement {
@@ -79,7 +102,9 @@ function createButton(label: string, className: string, title = ""): HTMLButtonE
 
 export function renderChat(host: HTMLElement, options: ChatViewOptions): ChatViewHandle {
   host.replaceChildren();
-  const drafts: ImageDraft[] = [];
+  const drafts = retainedDrafts.get(options.scope) ?? [];
+  retainedDrafts.delete(options.scope);
+  const renderedRows = new Map<string, { row: HTMLElement; key: string }>();
   let destroyed = false;
 
   const root = document.createElement("section");
@@ -95,6 +120,9 @@ export function renderChat(host: HTMLElement, options: ChatViewOptions): ChatVie
 
   const renderMessage = async (message: ChatMessageDto): Promise<void> => {
     if (destroyed) return;
+    const id = messageId(message);
+    const key = messageKey(message);
+    if (renderedRows.get(id)?.key === key) return;
     const row = document.createElement("article");
     row.className = "chat-message";
     if (options.account && isMention(message, options.account.username)) row.classList.add("chat-mention");
@@ -135,8 +163,11 @@ export function renderChat(host: HTMLElement, options: ChatViewOptions): ChatVie
       copy.onclick = () => { void navigator.clipboard?.writeText(message.text ?? ""); };
       actions.append(copy);
     }
-    row.append(actions);
-    list.append(row);
+    const prior = renderedRows.get(id);
+    if (prior?.key === key) return;
+    if (prior) prior.row.replaceWith(row);
+    else list.append(row);
+    renderedRows.set(id, { row, key });
   };
 
   const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 120;
@@ -146,8 +177,19 @@ export function renderChat(host: HTMLElement, options: ChatViewOptions): ChatVie
     if (!destroyed && nearBottom) list.scrollTop = list.scrollHeight;
   });
 
+  function updateMessages(incoming: readonly ChatMessageDto[]): void {
+    if (destroyed) return;
+    const changed = incoming.filter((message) => renderedRows.get(messageId(message))?.key !== messageKey(message)).slice(-100);
+    if (!changed.length) return;
+    const shouldScroll = list.scrollHeight - list.scrollTop - list.clientHeight < 120;
+    void Promise.all(changed.map((message) => renderMessage(message))).then(() => {
+      if (!destroyed && shouldScroll) list.scrollTop = list.scrollHeight;
+    });
+  }
+
   const preview = document.createElement("div");
   preview.className = "image-drafts";
+  for (const draft of drafts) preview.append(draft.row);
   const fileInput = document.createElement("input");
   fileInput.type = "file";
   fileInput.multiple = true;
@@ -232,6 +274,7 @@ export function renderChat(host: HTMLElement, options: ChatViewOptions): ChatVie
       options.onDraft("");
       for (const draft of drafts) URL.revokeObjectURL(draft.url);
       drafts.splice(0);
+      retainedDrafts.delete(options.scope);
       preview.replaceChildren();
     } catch (error) {
       options.onError(error instanceof Error ? error.message : String(error));
@@ -253,11 +296,12 @@ export function renderChat(host: HTMLElement, options: ChatViewOptions): ChatVie
 
   return {
     element: root,
+    scope: options.scope,
+    updateMessages,
     destroy: () => {
       destroyed = true;
       void emojiModule().then((module) => module.closeEmojiPicker()).catch(() => {});
-      for (const draft of drafts) URL.revokeObjectURL(draft.url);
-      drafts.splice(0);
+      if (drafts.length) retainedDrafts.set(options.scope, drafts);
       root.remove();
     },
   };

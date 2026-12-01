@@ -1,4 +1,4 @@
-import type { AnalysisMoveDto, AnalysisReportDto, ReplayDto, ReplayFrameDto } from "./dto";
+import { ANALYSIS_STATUSES, ANALYSIS_WARNING_CODES, type AnalysisMoveDto, type AnalysisReportDto, type ReplayDto, type ReplayFrameDto } from "./dto";
 
 export const ANALYSIS_STATUS_TEXT: Record<AnalysisReportDto["status"], string> = {
   missing: "尚未生成分析报告",
@@ -93,8 +93,9 @@ export function replayLabel(replay: ReplayDto, index: number): string {
 
 export function analysisSummary(report: AnalysisReportDto | null): string {
   if (!report) return ANALYSIS_STATUS_TEXT.missing;
-  const analyzed = report.moves.filter((move) => move.status === "analyzed" || typeof move.loss === "number").length;
-  const total = typeof report.summary?.totalMoves === "number" ? report.summary.totalMoves : report.moves.length;
+  const analyzed = report.coverage?.analyzedMoves
+    ?? report.moves.filter((move) => move.status === "analyzed").length;
+  const total = report.coverage?.totalMoves ?? finiteNumber(report.summary?.totalMoves) ?? report.moves.length;
   const blunders = report.blunders?.length ?? 0;
   return `${ANALYSIS_STATUS_TEXT[report.status]} · ${analyzed}/${total} 步 · 关键失误 ${blunders}${report.error ? ` · ${report.error}` : ""}`;
 }
@@ -170,15 +171,28 @@ export function normalizeAnalysisReport(raw: unknown): AnalysisReportDto | null 
     }];
   }) : undefined;
   const warnings = Array.isArray(source.warnings) ? source.warnings.map(String).join(" ") : "";
-  const validStatus: AnalysisReportDto["status"][] = ["missing", "pending", "partial", "ready", "failed"];
+  const warningCodes = Array.isArray(source.warningCodes) ? source.warningCodes.map(String) : [];
+  const validStatus: AnalysisReportDto["status"][] = [...ANALYSIS_STATUSES];
   const reported = validStatus.find((status) => status === source.status);
+  const partialCodes: readonly string[] = ANALYSIS_WARNING_CODES;
   const status = reported ?? (typeof source.error === "string" ? "failed"
-    : warnings.includes("预算耗尽") || warnings.includes("旧棋谱缺少逐帧索引") || /局面帧\(\d+\)少于棋步/.test(warnings) ? "partial"
+    : warningCodes.some(code => partialCodes.includes(code)) || warnings.includes("预算耗尽")
+      || warnings.includes("旧棋谱缺少逐帧索引") || /局面帧\(\d+\)少于棋步/.test(warnings) ? "partial"
       : moves.length ? "ready" : "missing");
+  const reportedCoverage = record(source.coverage);
+  const coverage = reportedCoverage && Number.isFinite(reportedCoverage.totalMoves)
+    ? {
+      analyzedMoves: finiteNumber(reportedCoverage.analyzedMoves) ?? moves.length - unanalyzed,
+      totalMoves: finiteNumber(reportedCoverage.totalMoves) ?? moves.length,
+      limited: reportedCoverage.limited === true,
+    }
+    : undefined;
   return {
     code: typeof source.code === "string" ? source.code : "",
     status,
     moves,
+    warningCodes,
+    coverage,
     error: typeof source.error === "string" ? source.error : warnings || undefined,
     curve,
     blunders,
