@@ -51,11 +51,13 @@ export function renderBoard(svg: SVGSVGElement, model: BoardViewModel, handlers:
   defs.append(marker);
 
   const staticLayer = svgEl("g", { class: "board-static" });
-  for (const [a, b] of model.roads) staticLayer.append(svgEl("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "road" }));
-  for (const [a, b] of model.rails) {
-    staticLayer.append(svgEl("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "rail-base" }));
-    staticLayer.append(svgEl("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: "rail" }));
-  }
+  // Merge road/rail segments into single paths to cut DOM node count (P03).
+  const roadD = model.roads.map(([a, b]) => `M ${a.x} ${a.y} L ${b.x} ${b.y}`).join(" ");
+  if (roadD) staticLayer.append(svgEl("path", { d: roadD, class: "road" }));
+  const railBaseD = model.rails.map(([a, b]) => `M ${a.x} ${a.y} L ${b.x} ${b.y}`).join(" ");
+  if (railBaseD) staticLayer.append(svgEl("path", { d: railBaseD, class: "rail-base" }));
+  const railD = model.rails.map(([a, b]) => `M ${a.x} ${a.y} L ${b.x} ${b.y}`).join(" ");
+  if (railD) staticLayer.append(svgEl("path", { d: railD, class: "rail" }));
   for (const label of model.seatLabels) {
     const text = svgEl("text", { x: label.point.x, y: label.point.y, class: "sector-label" });
     text.textContent = label.label;

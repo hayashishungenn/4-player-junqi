@@ -19,4 +19,18 @@ export default defineConfig({
       "/socket.io": { target, ws: true },
     },
   },
+  build: {
+    target: "es2022",
+    minify: true,
+    cssCodeSplit: true,
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/mygo-runtime")) return "vendor";
+          return undefined;
+        },
+      },
+    },
+  },
 });
