@@ -43,3 +43,30 @@
 复核期间一次三轮连续的 `npm test` 中，前两轮各多出一项失败：`analysis-calibration.test.js:45`（同种子重复分析不完全一致）与 `eval-harness.test.js:72`。独立复跑这两个文件均通过，本轮补正后的两次全量运行也均为冻结的 4 项，未能稳定复现。
 
 疑似根因：`bots/engine/analysis.js` 用 `Date.now()` 墙钟预算限制采样，而 `test/analysis-calibration.test.js:45-50` 在剥离 `elapsedMs` 后断言逐字段相等；机器负载变化可能改变采样数。处理建议：单独登记为测试稳定性问题，改用确定性预算/样本数注入，不在本轮修改断言或重定基线。
+
+## 6. 2026-11-30 当前树基线补记（追加，不覆盖上文记录）
+
+- 当前树 `code/siguo-junqi` 全量 `npm test` 基线：**140 tests / 136 pass / 4 fail**，失败名集合与上文冻结的四项一致：`test/admin-chat2512.test.js:30`、`test/auto-draw.test.js:26`、`test/features-233.test.js:20`、`test/features-245.test.js:10`。登记详见 `research/test-baseline-20261130.md`。
+- 数字来自本轮审查计划给定的当前树基线；本节追加组未重跑会启动固定端口服务器的全量套件（并行 agent 会踩端口），因此不宣称独立复现。
+- `auto-draw` 首因订正：第 1 节已指出 `resetRoomsOnce` 覆盖夹具，此处明确其为**超时首因**——`server/server.js` 模块初始化时同步调用 `resetRoomsOnce`，`server/room-archive.js:12-20` 因临时目录缺少 `rooms.json.reset-2.5.11` 标记而把测试在 `:40` 写入的 `rooms.json` 覆盖为空，导致 join-room 只回 `game-error`、测试等待 `room-state` 超时；不是走子边界、胜负优先或和棋判定出错。修复建议仍为夹具写入前补写标记，不改 `resetRoomsOnce` 语义。
+- CI 登记：`.github/workflows/verify.yml` 中该 job 必须按失败如实变红，不得把冻结失败写死成绿。
+
+## 7. 解除冻结并修复后的复核（2026-11-30，本节更新上文状态）
+
+- 全量复跑：`cd code/siguo-junqi && npm test` → **148 tests / 148 pass / 0 fail**（退出码 0）；
+  `test/auto-draw.test.js` 另连续三轮单独复跑均通过。
+- `admin-chat2512`：测试桩补 `dataset={}`，点击目标改为 `panel.querySelectorAll('button,input,select')[0]`；
+  未改 `public/chat-controls.js`。
+- `auto-draw`：`stop()` 同时检查 `exitCode`/`signalCode` 并置空 `child`；`move()` 按目标 `ply` 等待
+  `room-state`；新增 `waitForRooms` 先等防抖存档反映最新状态再关停。Windows 上 `child.kill()`
+  走 `TerminateProcess`，不会触发服务端 SIGTERM 处理函数，不能依赖关停 flush 作为测试同步点。
+  服务端侧修复 `emitRoom` 顶部恢复 `saveRooms()` 排程、`debouncedWriter.flush()` 用 generation
+   覆盖写入过程中产生的新修订、`resetRoomsOnce` 对已有合法房间存档只写 marker 不清空。
+- `features-233`：第 4 节建议仍适用但措辞需按实际断言更新——交战伤亡后 `canUndo=false`，
+  `undo-move` 返回“只能撤回本人未造成棋子死亡的上一步…”；测试断言该拒绝行为。
+- `features-245`：`rating=-100` 断言改为 400（合法下界 0），`rating=8000` 断言回填成功；
+  未改服务端评分口径。
+- 生产代码额外修复：`server/server.js` 启动时在变更检测之前 `normalizeAccount` 会让
+  `accountDataChanged` 永远为 false，导致 `ratingHistory` 等规范化字段不落盘；已移除提前归一化，
+  并在创建账号时先 `normalizeAccount` 再 `flush`。
+- 第 3 节覆盖缺口中“未执行”的部分现已由上述用例实际执行；第 5 节偶发第五失败仍未稳定复现。

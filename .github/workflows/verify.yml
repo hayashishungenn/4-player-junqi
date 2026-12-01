@@ -1,0 +1,70 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+# 三个 job 分别覆盖桌面前端、桌面 Go 启动器与主工程服务。
+# 主工程全量 npm test 已修复原冻结的 4 项失败，当前基线 148/148/0，
+# 登记见 research/test-baseline-20261130.md；这里不设置 continue-on-error，
+# 不用 `|| true` 掩盖真实失败。
+
+jobs:
+  desktop-web:
+    name: mygo-desktop / bun typecheck + src tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/mygo-desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: 冻结依赖安装
+        run: bun install --frozen-lockfile
+      - name: 类型检查
+        run: bun run typecheck
+      - name: 前端纯单测
+        run: bun test src
+
+  desktop-go:
+    name: mygo-desktop / go test + gofmt
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/mygo-desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: code/mygo-desktop/go.mod
+          cache-dependency-path: code/mygo-desktop/go.sum
+      - name: Go 测试
+        run: go test ./...
+      - name: gofmt 检查
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未格式化："
+            echo "$unformatted"
+            exit 1
+          fi
+
+  server:
+    name: siguo-junqi / npm test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/siguo-junqi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: code/siguo-junqi/package-lock.json
+      - name: 冻结依赖安装
+        run: npm ci
+      - name: 全量测试（148/148/0）
+        run: npm test
