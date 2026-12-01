@@ -125,7 +125,7 @@ export class NodeAdapter implements ApplicationApi {
   }
 
   /** 先登记 waiter 再发送，确保同步到达的确认/错误不会错过。 */
-  private waitFor(match: (event: AppEvent) => boolean, timeoutMs = 8000, send?: () => void): Promise<AppEvent> {
+  private waitFor(match: (event: AppEvent) => boolean, timeoutMs = 5000, send?: () => void): Promise<AppEvent> {
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
         match, resolve, reject, settled: false,
@@ -232,7 +232,7 @@ export class NodeAdapter implements ApplicationApi {
           if (index >= 0) this.connectionWaiters.splice(index, 1);
           resolve();
         };
-        const timer = setTimeout(settle, 8000);
+        const timer = setTimeout(settle, 5000);
         this.connectionWaiters.push(settle);
       });
     }
