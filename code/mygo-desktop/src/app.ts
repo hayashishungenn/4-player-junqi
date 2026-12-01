@@ -206,7 +206,12 @@ export function mountApp(options: AppOptions): DesktopApp {
 
   function renderNotice(): void {
     const message = notice || state.server.lastError?.message || "";
-    if (message) target.append(el("div", "notice", message));
+    if (message) {
+      const node = el("div", "notice", message);
+      node.setAttribute("role", "alert");
+      node.setAttribute("aria-live", "assertive");
+      target.append(node);
+    }
   }
 
   function renderCreateForm(): void {
