@@ -1,6 +1,9 @@
-"""评测：训练好的 JunqiActorCritic（team0 = 学习方）对战规则基线 HeuristicBotWrapper（team1）。
+"""评测 smoke（非验收）：JunqiActorCritic 固定 team0（单侧座位）对战规则基线 HeuristicBotWrapper（team1）。
 
-用途：量化 checkpoint 的真实胜率，对应任务书阶段三验收线（胜率≥65%）。
+非验收 smoke：模型固定为 team0（单侧座位）、不轮换座位，汇总只打印 wins/losses/draws，
+不写 W+L/N（既不以 W/N 也不以 W/(W+L) 作为验收口径），不得对应或声称达到
+任务书阶段三 65% 验收线。正式验收须用 eval_tournament.py + analyze_tournament.py
+的双侧座位、300 局/候选、W/N 主口径与配对差异 CI。
 用法：
     python evaluate_5070ti.py --games 32 --ckpt junqi_rtx5070ti_latest.pt
     python evaluate_5070ti.py --games 32 --ckpt junqi_best_iter240.pt \
@@ -87,7 +90,7 @@ def main():
     mode = "sample" if args.sample else "argmax"
     print(f"games={total} wins={wins} losses={losses} draws={draws} "
           f"(mode={mode}, T={args.temperature}, seed={args.seed})")
-    print(f"win_rate={wins/total*100:.1f}%  win_rate_excl_draw={wins/max(wins+losses,1)*100:.1f}%")
+    print("非验收 smoke：单侧座位，不写 W+L/N；正式口径见 eval_tournament.py + analyze_tournament.py")
 
 
 if __name__ == "__main__":

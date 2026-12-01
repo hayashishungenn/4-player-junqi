@@ -1,16 +1,21 @@
+import argparse
 import copy
 import ctypes
+import hashlib
 import multiprocessing as mp
 import random
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+HERE = Path(__file__).resolve().parent
 
 
 # =====================================================================
@@ -583,13 +588,28 @@ class SharedMemVecEnv:
             conn.recv()
 
     def close(self):
-        for conn in self.conns:
-            try:
-                conn.send(("CLOSE", None))
-            except Exception:
-                pass
-        for p in self.procs:
-            p.join(timeout=2)
+        try:
+            for conn in self.conns:
+                try:
+                    conn.send(("CLOSE", None))
+                except Exception:
+                    pass
+        finally:
+            # 先给 worker 退出机会，超时后 terminate/kill 并回收，最后关闭父端管道。
+            for p in self.procs:
+                p.join(timeout=2)
+            for p in self.procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=1)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+            for conn in self.conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 # =====================================================================
@@ -704,6 +724,7 @@ class GPUTrainConfig:
     pool_max_size: int = 20
     opponent_pool_enabled: bool = False  # 阶段三：固定对手 = 启发式规则基线
     snapshot_interval: int = 10
+    out_dir: Path = HERE                 # 权重输出目录，默认脚本所在目录，避免写到启动时的 cwd
     logp_clamp: float = 20.0             # ratio 上界；达到边界的样本比例单独记录
     kl_target: float = 0.02              # approx KL 早停阈值；触发后跳过剩余 minibatch
 
@@ -711,6 +732,8 @@ class GPUTrainConfig:
 class HighThroughputSelfPlayTrainer:
     def __init__(self, cfg: GPUTrainConfig):
         self.cfg = cfg
+        self.out_dir = Path(cfg.out_dir).expanduser().resolve()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
         assert torch.cuda.is_available(), "未检测到 CUDA GPU，请检查 PyTorch CUDA 环境！"
         self.device = torch.device("cuda:0")
 
@@ -993,6 +1016,18 @@ class HighThroughputSelfPlayTrainer:
             "early_stop": early_stop,
         }
 
+    def _save_checkpoint(self, name: str):
+        """先写临时文件再替换，并打印绝对路径与 SHA256 供评测登记。"""
+        path = self.out_dir / name
+        temp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(self.policy.state_dict(), temp)
+        temp.replace(path)
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        print(f"[CKPT] {path} sha256={h.hexdigest()}", flush=True)
+
     def train(self):
         gpu_name = torch.cuda.get_device_name(0)
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
@@ -1017,8 +1052,8 @@ class HighThroughputSelfPlayTrainer:
 
                 if it % self.cfg.snapshot_interval == 0:
                     self._push_snapshot()
-                    torch.save(self.policy.state_dict(), f"junqi_iter{it:03d}.pt")
-                    torch.save(self.policy.state_dict(), "junqi_rtx5070ti_latest.pt")
+                    self._save_checkpoint(f"junqi_iter{it:03d}.pt")
+                    self._save_checkpoint("junqi_rtx5070ti_latest.pt")
 
                 if it % 2 == 0 or it == 1:
                     alloc_vram = torch.cuda.max_memory_allocated(0) / (1024 ** 3)
@@ -1038,11 +1073,16 @@ class HighThroughputSelfPlayTrainer:
 if __name__ == "__main__":
     # Windows 多进程强制要求在 __main__ 保护块下启动
     mp.freeze_support()
+    ap = argparse.ArgumentParser(description="RTX 5070 Ti 批量自我对弈训练")
+    ap.add_argument("--out-dir", type=Path, default=HERE,
+                    help="权重输出目录（默认脚本所在目录，而非当前工作目录）")
+    args = ap.parse_args()
     config = GPUTrainConfig(
         num_envs=24,          # 若 CPU 核心 >= 16 可调至 32，进一步提升采样 SPS
         steps_per_env=512,
         batch_size=2048,
         total_iterations=400,
+        out_dir=args.out_dir,
     )
     trainer = HighThroughputSelfPlayTrainer(config)
     trainer.train()
