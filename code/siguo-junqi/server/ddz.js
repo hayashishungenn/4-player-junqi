@@ -4,9 +4,23 @@ import crypto from 'node:crypto';
 import {DdzTable} from './ddz-engine.js';
 import {atomicWrite} from './room-archive.js';
 import {emojis} from '../public/emojis.js';
+import {CHAT_RATE_LIMIT_MS,CHAT_RECALL_WINDOW_MS,MAX_CHAT_HISTORY,MAX_CHAT_LENGTH} from './chat-text.js';
 export function installDdz(app,{accounts,authorize,profile,canonicalUsername,isAdmin,changeChat,groupCan,isGloballyMuted,dataDir,canCreateRoom,useRoomQuota}){
  const rooms=new Map(),scores=Object.create(null),file=path.join(dataDir,'ddz-rooms.json'),limits=new Map(),seen=new Map();
- if(fs.existsSync(file)){const data=JSON.parse(fs.readFileSync(file,'utf8'));if(data.version!==1)throw Error('斗地主存档版本无效');Object.assign(scores,data.scores);for(const r of data.rooms){r.table=Object.assign(new DdzTable(),r.table);r.members=new Set(r.members);r.table.deadline=0;delete r.table.time;if(!Array.isArray(r.table.publicPlays)){const remaining=new Set(r.table.players.flatMap(p=>p?.cards||[]));if(r.table.landlord<0)for(const c of r.table.bottom||[])remaining.add(c);r.table.publicPlays=r.table.hand?Array.from({length:r.table.max===3?54:108},(_,i)=>i).filter(c=>!remaining.has(c)):[];}rooms.set(r.id,r);}}
+ if(fs.existsSync(file)){
+  try{
+   const data=JSON.parse(fs.readFileSync(file,'utf8'));
+   if(data.version!==1)throw Error('斗地主存档版本无效');
+   Object.assign(scores,data.scores);
+   for(const r of data.rooms){r.table=Object.assign(new DdzTable(),r.table);r.members=new Set(r.members);r.table.deadline=0;delete r.table.time;if(!Array.isArray(r.table.publicPlays)){const remaining=new Set(r.table.players.flatMap(p=>p?.cards||[]));if(r.table.landlord<0)for(const c of r.table.bottom||[])remaining.add(c);r.table.publicPlays=r.table.hand?Array.from({length:r.table.max===3?54:108},(_,i)=>i).filter(c=>!remaining.has(c)):[];}rooms.set(r.id,r);}
+  }catch(e){
+   // 坏档隔离后以空数据启动，避免单份损坏文件导致整个服务无法开机。
+   for(const k of Object.keys(scores))delete scores[k];rooms.clear();
+   const backup=`${file}.corrupt-${new Date().toISOString().replace(/[:.]/g,'-')}`;
+   try{fs.renameSync(file,backup);console.error(`[ddz] 存档已隔离到 ${backup}，将以空数据启动:`,e.message);}
+   catch(renameError){throw Error(`[ddz] 存档损坏且无法隔离，已停止启动以避免覆盖原档: ${renameError.message}`);}
+  }
+ }
  const serialize=()=>JSON.stringify({version:1,scores,rooms:[...rooms.values()].map(r=>({...r,members:[...r.members]}))});
  function restore(s){const d=JSON.parse(s);for(const k of Object.keys(scores))delete scores[k];Object.assign(scores,d.scores);rooms.clear();for(const r of d.rooms){r.table=Object.assign(new DdzTable(),r.table);r.members=new Set(r.members);rooms.set(r.id,r);}}
  function settle(){for(const r of rooms.values())if(r.table.pendingResults){for(const {id,delta}of r.table.pendingResults){const before=scores[id]||0;const change=r.table.result?.deltas.find(d=>d.id===id);if(change)change.before=before;const next=before+delta;if(change)change.after=next;if(!Number.isSafeInteger(next))throw Error('积分超出范围');scores[id]=next;}r.table.pendingResults=null;}}
@@ -41,16 +55,18 @@ export function installDdz(app,{accounts,authorize,profile,canonicalUsername,isA
  else if(b.op==='kick'){owner(req,r,n);const target=canonicalUsername(b.username);if(target===n)throw error('不能踢出自己');t.leave(target);r.members.delete(target);}
  else throw error('未知操作');res.json(view(r,n));});
  function canChat(n,r){if(!groupCan(n,'chat'))throw error('你所在分组已暂停聊天功能',403);if(isGloballyMuted(n)||r.muted.includes(n))throw error('你已被禁言',403);}
- route('post','/api/ddz/rooms/:id/chat',(req,res)=>{const n=user(req),r=room(req,n);canChat(n,r);const value=text(req.body.text,8000),recent=r.chat.at(-1);if(recent?.name===n&&Date.now()-recent.time<700)throw error('请求过于频繁',429);r.chat.push({id:crypto.randomUUID(),name:n,text:value,time:Date.now()});r.chat=r.chat.slice(-100);save();res.json({ok:true});});
+ route('post','/api/ddz/rooms/:id/chat',(req,res)=>{const n=user(req),r=room(req,n);canChat(n,r);const value=text(req.body.text,MAX_CHAT_LENGTH),recent=r.chat.at(-1);if(recent?.name===n&&Date.now()-recent.time<CHAT_RATE_LIMIT_MS)throw error('请求过于频繁',429);r.chat.push({id:crypto.randomUUID(),name:n,text:value,time:Date.now()});r.chat=r.chat.slice(-MAX_CHAT_HISTORY);save();res.json({ok:true});});
  route('post','/api/ddz/rooms/:id/chat-action',(req,res)=>{
   const n=user(req),r=room(req,n),b=req.body||{},m=r.chat.find(m=>m.id===b.id);
   if(b.action==='react'){canChat(n,r);if(!m||m.recalled||!emojis.includes(b.emoji))throw error('无效操作');m.reactions||={};const users=m.reactions[b.emoji]||=[];const i=users.indexOf(n);if(i<0)users.push(n);else users.splice(i,1);if(!users.length)delete m.reactions[b.emoji];}
-  else if(b.action==='recall-own'){if(!m||m.name!==n||Date.now()-m.time>300000)throw error('超过 5 分钟，无法撤回');m.text='';m.recalled=true;delete m.reactions;}
+  else if(b.action==='recall-own'){if(!m||m.name!==n||Date.now()-m.time>CHAT_RECALL_WINDOW_MS)throw error('超过 5 分钟，无法撤回');m.text='';m.recalled=true;delete m.reactions;}
   else{owner(req,r,n);if(!['mute','unmute','delete'].includes(b.action))throw error('无效操作');const message=changeChat(r.chat,r.muted,{...b,username:b.username?canonicalUsername(b.username):undefined},isAdmin(req)?3:1,n);if(message)throw error(message);}save();res.json({ok:true});
  });
  route('get','/api/admin/ddz',(req,res)=>{if(!isAdmin(req))throw error('需要管理员权限',403);res.json({accounts:Object.keys(accounts).filter(n=>accounts[n].type!=='bot'&&accounts[n].status!=='pending').map(username=>({username,...profile(username),score:scores[username]||0})),rooms:[...rooms.values()].map(detail),bytes:fs.existsSync(file)?fs.statSync(file).size:0});});
  route('post','/api/admin/ddz/scores',(req,res)=>{if(!isAdmin(req))throw error('需要管理员权限',403);const b=req.body||{};if(!Array.isArray(b.usernames)||!b.usernames.length||b.usernames.length>10000||typeof b.score!=='number'||!Number.isSafeInteger(b.score)||Math.abs(b.score)>1000000000)throw error('积分必须是-1000000000至1000000000的整数');const names=[...new Set(b.usernames.map(n=>typeof n==='string'?canonicalUsername(n):''))];for(const n of names)if(!Object.hasOwn(accounts,n)||accounts[n].type==='bot'||accounts[n].status==='pending')throw error('账号不存在或不是玩家账号');for(const n of names)scores[n]=b.score;res.json({ok:true,count:names.length,score:b.score});});
  route('post','/api/admin/ddz/rooms/:id',(req,res)=>{if(!isAdmin(req))throw error('需要管理员权限',403);const r=rooms.get(req.params.id);if(!r)throw error('房间不存在',404);const b=req.body||{};if(b.action==='delete')rooms.delete(r.id);else if(b.action==='end')r.table.cancel();else if(b.action==='clear-chat')r.chat=[];else if(b.action==='chat')return res.json({messages:r.chat.map(m=>({...m,...profile(m.name)})),muted:r.muted});else if(b.action==='moderate'){const payload={...b.payload};if(!['mute','unmute','delete'].includes(payload.action))throw error('无效操作');if(payload.username)payload.username=canonicalUsername(payload.username);const msg=changeChat(r.chat,r.muted,payload,3,null);if(msg)throw error(msg);}else throw error('无效操作');res.json({ok:true});});
  const timer=setInterval(()=>{try{const cancelled=[...rooms.values()].filter(r=>['bidding','playing'].includes(r.table.phase)&&r.table.players.some(p=>p&&!permitted(p.id)));if(cancelled.length)transact(()=>{for(const r of cancelled)r.table.cancel();});}catch(e){console.error('[ddz]',e.message);}},1000);timer.unref();
- return {canEnter:(n,s)=>s.startsWith('ddz:')&&permitted(n)&&!!rooms.get(s.slice(4))?.members.has(n),isMuted:(n,s)=>isGloballyMuted(n)||!!rooms.get(s.slice(4))?.muted.includes(n)};
+ // 限流与在线标记按分钟回收，避免长期运行时无界累积。
+ const sweep=setInterval(()=>{const now=Date.now();for(const [name,value] of limits)if(now-value.time>60000)limits.delete(name);for(const [name,time] of seen)if(now-time>60000)seen.delete(name);},60000);sweep.unref();
+ return {canEnter:(n,s)=>s.startsWith('ddz:')&&permitted(n)&&!!rooms.get(s.slice(4))?.members.has(n),isMuted:(n,s)=>isGloballyMuted(n)||!!rooms.get(s.slice(4))?.muted.includes(n),close:()=>{clearInterval(timer);clearInterval(sweep);}};
 }

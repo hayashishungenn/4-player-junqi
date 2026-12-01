@@ -72,9 +72,9 @@ test('announcements, private layouts, room names and undo over encrypted transpo
   assert.ok(attack, 'front railway must allow an attack');
   const beforeBattle=structuredClone(a);
   pending=wait(one,'room-state',s=>s.ply===3);one.emit('move',attack);a=await pending;
-  assert.equal(a.canUndo,true);assert.ok(a.pieces.length<beforeBattle.pieces.length);
-  pending=wait(one,'room-state',s=>s.ply===2);one.emit('undo-move');a=await pending;
-  assert.deepEqual(a.pieces,beforeBattle.pieces);assert.deepEqual(a.players,beforeBattle.players);
+  // 造成棋子死亡的着法不允许撤回，避免借助 undo 恢复已被公开的战斗结果。
+  assert.equal(a.canUndo,false);assert.ok(a.pieces.length<beforeBattle.pieces.length);
+  const casualtyUndo=wait(one,'game-error');one.emit('undo-move');assert.match(await casualtyUndo,/未造成棋子死亡/);
   // Explicit account saves and announcement flushes must include private presets.
   const stored=JSON.parse(await readFile(path.join(dir,'accounts.json'),'utf8'));
   assert.equal(stored.PlayerOne.layouts.length,2);assert.equal(stored.PlayerTwo.layouts,undefined);

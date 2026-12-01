@@ -11,6 +11,7 @@ import { emojis as EMOJIS } from '../public/emojis.js';
 import { installBotApi } from "./bot-api.js";
 import { installHostedBots } from "./hosted-bots.js";
 import { debouncedWriter } from "./persist.js";
+import { CHAT_RECALL_WINDOW_MS, MAX_CHAT_HISTORY, MAX_CHAT_LENGTH, cleanChatText, parseMentions } from "./chat-text.js";
 import { submitAnalysis, analysisStats, taskKey } from "./analysis-runner.js";
 import { botView } from "../bots/engine/bot.js";
 import { chooseStrongMove } from "../bots/engine/search.js";
@@ -45,6 +46,12 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
+let shuttingDown = false;
+// 先拒绝新请求再落盘；否则 flush 期间进入的写请求会把内容写进已被快照的文件。
+app.use((req, res, next) => {
+  if (shuttingDown) return res.status(503).json({ error: '服务正在关闭，请稍后重试' });
+  next();
+});
 for(const method of ['get','post','put','patch','delete']){
   const original=app[method].bind(app);
   app[method]=(route,...handlers)=>original(route,...handlers.map(handler=>handler?.constructor?.name==='AsyncFunction'?
@@ -63,6 +70,37 @@ const io = new Server(server, {
 });
 const rooms = new Map();
 const sessions = new Map();
+// 已结束且未要求保留历史的房间只短暂停留，超时后淘汰，避免长期运行时房间表无界增长。
+const FINISHED_ROOM_TTL_MS = 30 * 60 * 1000;
+const roomSweep = setInterval(() => {
+  const now = Date.now();
+  let removed = false;
+  for (const room of rooms.values()) {
+    if (room.phase !== 'finished' || room.keepRoomHistory) continue;
+    if (room.finishedAt && now - room.finishedAt > FINISHED_ROOM_TTL_MS) {
+      rooms.delete(room.code);
+      botAPI.update(room);
+      // 与管理员删除房间一致：清除仍在房内的连接成员身份，否则重进会被
+      // join-room 的幂等守卫误判为“你已经在房间中”，后续操作也会被静默丢弃。
+      for (const socket of io.sockets.sockets.values()) {
+        if (socket.data.roomCode !== room.code) continue;
+        socket.emit('room-closed'); socket.leave(room.code);
+        socket.data.roomCode = null; socket.data.seat = null; socket.data.spectator = false;
+      }
+      removed = true;
+    }
+  }
+  // 淘汰已结束房间也是房间列表变化，必须广播，否则客户端继续展示已失效的对局。
+  if (removed) emitLobby();
+}, 60_000);
+roomSweep.unref();
+// 过期会话惰性拒绝不够：长期运行的进程会无限累积 token。定时回收，且不让定时器阻止退出。
+const SESSION_SWEEP_MS = 60_000;
+const sessionSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [token, session] of sessions) if (session.expiresAt <= now) sessions.delete(token);
+}, SESSION_SWEEP_MS);
+sessionSweep.unref();
 const presence = new Map(); // keyed by session token, so logout invalidates presence immediately
 const PORT = Number(process.env.PORT || 3000);
 const LEGACY_ACCOUNTS_FILE = path.join(__dirname, "../data/accounts.json");
@@ -79,7 +117,11 @@ const LOBBY_CHAT_FILE = path.join(process.env.ACCOUNTS_FILE ? path.dirname(ACCOU
 function readJson(file, fallback) {
   if (!fs.existsSync(file)) return fallback;
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (error) { console.error(`[持久化] 读取 ${file} 失败，已回退到空数据:`, error?.message || error); return fallback; }
+  catch (error) {
+    quarantineBrokenJson(file, error);
+    console.error(`[持久化] 读取 ${file} 失败，已回退到空数据:`, error?.message || error);
+    return fallback;
+  }
 }
 let lobbyChat = readJson(LOBBY_CHAT_FILE, []);
 const ANNOUNCEMENTS_FILE = path.join(path.dirname(LOBBY_CHAT_FILE), 'announcements.json');
@@ -102,10 +144,31 @@ for(const [id,g] of Object.entries(groupData.groups)){
   if(!Array.isArray(g.chat))g.chat=[]; g.chat=g.chat.slice(-100); if(!Array.isArray(g.muted))g.muted=[];
 }
 const saveLobbyModeration = debouncedWriter(async () => {
-  for (const [file, data] of [[ANNOUNCEMENTS_FILE, announcements], [LOBBY_CHAT_FILE, lobbyChat], [LOBBY_MUTES_FILE, lobbyMutes], [GLOBAL_BANS_FILE, globalBans], [GROUPS_FILE, groupData]]) {
-    await fsp.mkdir(path.dirname(file), { recursive: true });
-    await fsp.writeFile(file + ".tmp", JSON.stringify(data), { mode: 0o600 });
-    await fsp.rename(file + ".tmp", file);
+  const entries = [[ANNOUNCEMENTS_FILE, announcements], [LOBBY_CHAT_FILE, lobbyChat], [LOBBY_MUTES_FILE, lobbyMutes], [GLOBAL_BANS_FILE, globalBans], [GROUPS_FILE, groupData]];
+  const temps = [], originals = [];
+  try {
+    // 两阶段提交：先全部写入临时文件，全部成功后再统一替换；替换失败时回滚已替换的文件。
+    for (const [file, data] of entries) {
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      const temp = file + ".tmp";
+      await fsp.writeFile(temp, JSON.stringify(data), { mode: 0o600 });
+      temps.push(temp);
+    }
+    for (const [file] of entries) {
+      let original = null;
+      try { original = await fsp.readFile(file); } catch {}
+      originals.push([file, original]);
+      await fsp.rename(file + ".tmp", file);
+    }
+  } catch (error) {
+    for (const [file, original] of originals.reverse()) {
+      try {
+        if (original === null) await fsp.unlink(file);
+        else await fsp.writeFile(file, original, { mode: 0o600 });
+      } catch (rollbackError) { console.error(`[持久化] 回滚 ${file} 失败:`, rollbackError.message); }
+    }
+    for (const temp of temps) await fsp.unlink(temp).catch(() => {});
+    throw error;
   }
 });
 // 管理员账号通过 accounts[username].admin 标记；0=普通，1=普通，2=管理员，3=管理密钥。
@@ -154,8 +217,10 @@ function quarantineBrokenJson(file, error) {
     const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
     fs.renameSync(file, backup);
     console.error(`[持久化] ${file} 不是有效 JSON，已移到 ${backup}，服务将继续启动:`, error?.message || error);
+    return true;
   } catch (backupError) {
     console.error(`[持久化] ${file} 不是有效 JSON，且无法备份，服务仍将继续启动:`, error?.message || error, backupError?.message || backupError);
+    return false;
   }
 }
 function loadRoomsArchive() {
@@ -263,8 +328,19 @@ function accountProfile(username) {
 function loadAccounts() {
   const filenames = MIGRATE_LEGACY_ACCOUNTS ? [ACCOUNTS_FILE, LEGACY_ACCOUNTS_FILE] : [ACCOUNTS_FILE];
   for (const filename of filenames) {
-    try { return JSON.parse(fs.readFileSync(filename, "utf8")); }
-    catch {}
+    if (!fs.existsSync(filename)) continue;
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(filename, "utf8"));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('账号存档格式错误');
+    } catch (error) {
+      // 绝不静默清空：先保留坏档，再启动；备份失败则拒绝启动，避免后续写入覆盖旧数据。
+      if (!quarantineBrokenJson(filename, error)) {
+        throw new Error(`账号存档 ${filename} 损坏且无法备份，已停止启动以避免覆盖旧数据`);
+      }
+      continue;
+    }
+    return data;
   }
   return {};
 }
@@ -276,8 +352,7 @@ for (const name of Object.keys(accounts)) {
   if (namesSeen.has(key)) throw Error(`用户名大小写冲突：${name}；请先重命名冲突账号，账号数据未修改`);
   namesSeen.add(key);
 }
-// 启动时统一修正历史账号分数，确保所有 Rating 永远处于 0～8000。
-for (const account of Object.values(accounts)) normalizeAccount(account);
+// 历史账号统一由下方的变更检测循环修正并落盘；此处提前 normalize 会让 accountDataChanged 永远为 false。
 function canonicalUsername(value) {
   const name = String(value || '').trim();
   return Object.keys(accounts).find(key => key.toLowerCase() === name.toLowerCase()) || name;
@@ -317,6 +392,15 @@ const THROTTLE_WINDOW_MS = 10 * 60 * 1000;
 const AUTH_IP_FAIL_LIMIT = 25;
 const AUTH_USER_FAIL_LIMIT = 8;
 const AUTH_BLOCK_MS = 5 * 60 * 1000;
+// 失败的 auth:IP:用户名 记录不会被再次查询，必须后台回收，否则可无限撑大 Map。
+const THROTTLE_SWEEP_MS = 60_000;
+const throttleSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [key, rec] of throttleStore) {
+    if (rec.resetAt < now && rec.blockedUntil <= now) throttleStore.delete(key);
+  }
+}, THROTTLE_SWEEP_MS);
+throttleSweep.unref();
 function clientIp(req) {
   // req.ip honors the 'trust proxy' setting: when no trusted proxy is configured
   // it is the socket's real address, and X-Forwarded-For is ignored entirely.
@@ -450,7 +534,7 @@ app.post('/api/announcements', async (req, res) => {
   const user = authorizeRequest(req);
   if (!user || !(user.admin || isSuperAdmin(user.username))) return res.status(403).json({error:'只有管理员可以发布公告'});
   const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-  if (!text || text.length > 8000) return res.status(400).json({error:'公告须为 1–8000 字'});
+  if (!text || text.length > MAX_CHAT_LENGTH) return res.status(400).json({error:'公告须为 1–8000 字'});
   const message = {id:crypto.randomUUID(), name:user.username || '管理员', text, time:Date.now()};
   announcements.push(message); announcements = announcements.slice(-200);
   await saveLobbyModeration.flush();
@@ -523,9 +607,9 @@ app.post('/api/groups/:id/chat', async (req,res)=>{
   if(!admin&&account.groupId!==id)return res.status(403).json({error:'只能查看和使用自己分组的聊天室'});
   if(group.chatPaused&&!admin)return res.status(403).json({error:'该分组聊天已暂停'});
   if(globalBans.includes(user.username))return res.status(403).json({error:'你已被全站禁言'});
-  const text=String(req.body?.text||'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'').trim().slice(0,8000);if(!text)return res.status(400).json({error:'消息不能为空'});
+  const text=cleanChatText(req.body?.text);if(!text)return res.status(400).json({error:'消息不能为空'});
   if((group.muted||[]).includes(user.username))return res.status(403).json({error:'你已被该分组禁言'});
-  group.chat.push({id:crypto.randomUUID(),name:user.username,admin:isSuperAdmin(user.username),text,time:Date.now()});group.chat=group.chat.slice(-100);await saveLobbyModeration.flush();res.json({ok:true});
+  group.chat.push({id:crypto.randomUUID(),name:user.username,admin:isSuperAdmin(user.username),text,time:Date.now()});group.chat=group.chat.slice(-MAX_CHAT_HISTORY);await saveLobbyModeration.flush();res.json({ok:true});
 });
 
 app.post(['/api/groups/:id/chat/action','/api/admin/groups/:id/chat/action'], async (req,res)=>{
@@ -537,7 +621,7 @@ app.post(['/api/groups/:id/chat/action','/api/admin/groups/:id/chat/action'], as
   if(action==='recall'){
     if(!message||message.recalled)return res.status(404).json({error:'消息不存在'});
     if(message.name!==user.username)return res.status(403).json({error:'只能撤回自己的消息'});
-    if(Date.now()-message.time>5*60*1000)return res.status(400).json({error:'超过 5 分钟，无法撤回'});
+    if(Date.now()-message.time>CHAT_RECALL_WINDOW_MS)return res.status(400).json({error:'超过 5 分钟，无法撤回'});
     message.text='[已撤回]';message.recalled=true;delete message.reactions;
   }else if(action==='react'){
     if(!message||message.recalled)return res.status(404).json({error:'消息不存在'});
@@ -624,6 +708,17 @@ app.get('/api/rooms/:code/replay', (req, res) => {
 // 逐手分析：仅终局棋谱，限制步数与预算以避免阻塞事件循环。
 const analysisPath = code => path.join(HISTORY_DIR, 'analysis', `${code}.json`);
 const validAnalysisCode = code => /^[A-Za-z0-9_-]{1,32}$/.test(code || '');
+// 同一房间码的读-比较-写必须串行，否则并发分析会互相覆盖或误判覆盖度。
+const analysisWriteQueues = new Map();
+function queueAnalysisWrite(code, task) {
+  const previous = analysisWriteQueues.get(code) || Promise.resolve();
+  const current = previous.catch(() => {}).then(task);
+  analysisWriteQueues.set(code, current);
+  current.finally(() => {
+    if (analysisWriteQueues.get(code) === current) analysisWriteQueues.delete(code);
+  }).catch(() => {});
+  return current;
+}
 app.get('/api/rooms/:code/analysis', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   const user = authorizeRequest(req);
@@ -668,13 +763,36 @@ app.post('/api/rooms/:code/analysis', async (req, res) => {
   const budgetMs = Math.min(250, Math.max(50, Number(req.body?.budgetMs) || 150));
   const maxMoves = Math.min(80, Math.max(1, Number(req.body?.maxMoves) || 60));
   try {
+    const totalMoves = (room.replay.logs || []).filter(l => l.kind === 'move').length;
     const subset = { ...room.replay, logs: (room.replay.logs || []).filter(l => l.kind === 'move').slice(0, maxMoves) };
     const key = taskKey({ code: room.code, maxMoves, budgetMs, replay: subset });
-    let report;
+    let engineReport;
     try {
-      report = await submitAnalysis(key, subset, { budgetMs, mode: room.mode, seed: 7 });
+      engineReport = await submitAnalysis(key, subset, { budgetMs, mode: room.mode, seed: 7 });
     } catch (error) {
       return res.status(500).json({ error: '分析失败：' + error.message, code: error.code || 'ANALYSIS_FAILED' });
+    }
+    // 合并引擎 coverage：实际分析步数由引擎统计，服务端补上整局总步数；引擎告警与状态原样保留。
+    const engineCoverage = engineReport.coverage || {};
+    const truncated = subset.logs.length < totalMoves;
+    const analyzedMoves = Number.isFinite(engineCoverage.analyzedMoves) ? engineCoverage.analyzedMoves : subset.logs.length;
+    const report = {
+      ...engineReport,
+      coverage: {
+        ...engineCoverage,
+        analyzedMoves,
+        totalMoves,
+        limited: !!engineCoverage.limited || analyzedMoves < totalMoves,
+      },
+      status: engineReport.status || (truncated ? 'partial' : 'ready'),
+      warningCodes: [...(engineReport.warningCodes || [])],
+      warnings: [...(engineReport.warnings || [])],
+    };
+    // 只有在人为截断时才追加告警；预算耗尽等引擎告警已体现在 status/warningCodes 中。
+    if (truncated) {
+      if (!report.warningCodes.includes('analysis-truncated')) report.warningCodes.push('analysis-truncated');
+      report.warnings.push(`仅分析前 ${subset.logs.length}/${totalMoves} 步`);
+      report.status = 'partial';
     }
     // 持久化访问权限：仅本局参与者（含 BOT 账号）与管理员可在房间关闭后读取。
     const participants = new Set();
@@ -684,16 +802,20 @@ app.post('/api/rooms/:code/analysis', async (req, res) => {
     }
     for (const log of room.replay.logs || []) if (log.username) participants.add(canonicalUsername(log.username));
     report.access = { code: room.code, allowedUsers: [...participants], createdAt: Date.now() };
-    try {
-      await fsp.mkdir(path.dirname(analysisPath(room.code)), { recursive: true });
-      await fsp.writeFile(analysisPath(room.code), JSON.stringify(report), 'utf8');
-      report.persisted = true;
-    } catch (error) {
-      // 落盘失败不掩盖分析结果，报告仍返回给调用方。
-      report.persisted = false;
-      report.persistError = error.message;
-    }
-    res.json(report);
+    const saved = await queueAnalysisWrite(room.code, async () => {
+      const target = analysisPath(room.code);
+      let existing = null;
+      try { existing = JSON.parse(await fsp.readFile(target, 'utf8')); } catch {}
+      const keepExisting = Number(existing?.summary?.totalMoves) > Number(report.summary?.totalMoves || 0);
+      if (keepExisting) {
+        // 返回磁盘上真正的报告，而不是本次被丢弃的分析结果。
+        return { ...existing, persisted: false, persistError: '已保留覆盖度更高的分析报告' };
+      }
+      const { persisted, persistError, ...payload } = report;
+      atomicWrite(target, JSON.stringify(payload));
+      return { ...report, persisted: true };
+    }).catch(error => ({ ...report, persisted: false, persistError: error.message }));
+    res.json(saved);
   } catch (error) {
     res.status(500).json({ error: '分析失败：' + error.message });
   }
@@ -884,6 +1006,7 @@ app.post("/api/admin/accounts", async (request, response) => {
   if (!validCredentials(username, password)) return response.status(400).json({ error: "账号须为 2–16 位中文、字母、数字或下划线；密码须为 6–64 位" });
   if (accounts[username]) return response.status(409).json({ error: "账号已存在" });
   accounts[username] = { ...passwordHash(password), type, admin, rating: INITIAL_RATING, ratedGames: 0, peakRating: INITIAL_RATING, groupId:'default', roomCreateDay:'', roomCreateCount:0, ...(type==='bot'?{botLocalTurnLimitMs:5000,botServerTurnLimitMs:5000}:{}) };
+  normalizeAccount(accounts[username]);
   await saveAccounts.flush();
   response.status(201).json({ username });
 });
@@ -1056,7 +1179,11 @@ function cleanName(value) {
 }
 
 function roomSummaries() {
-  return [...rooms.values()].map((room) => ({
+  // 列表只保留近 24 小时的已结束房间，最多 100 条，避免大厅随历史无限膨胀。
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  return [...rooms.values()]
+    .filter(room => room.phase !== 'finished' || (room.finishedAt || room.createdAt || 0) >= cutoff)
+    .map((room) => ({
     code: room.code,
     name: room.name || room.code,
     capacity: room.capacity,
@@ -1071,7 +1198,7 @@ function roomSummaries() {
     finishedAt: room.finishedAt || null,
     ratingPool: room.ratingPool || null,
     winner: room.winner || null,
-  })).sort((a, b) => b.createdAt - a.createdAt);
+  })).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
 }
 
 function emitLobby() {
@@ -1197,6 +1324,8 @@ function serializeRoom(room, viewer) {
 }
 
 function emitRoom(room) {
+  // 房间状态每次变化都要重新排程落盘；广播去重不能顺便去掉存档调度。
+  saveRooms();
   if(room.drawOffer&&room.drawOffer.roster!==rosterSignature(room))room.drawOffer=null;
   transferHostIfNeeded(room);
   // Adjudicate at the start of a player's turn, equally for humans and bots.
@@ -1230,7 +1359,8 @@ function emitRoom(room) {
     io.sockets.sockets.get(player.socketId)?.emit("room-state", serializeRoom(room, player));
   }
   for (const [socketId, member] of room.spectators) io.sockets.sockets.get(socketId)?.emit("room-state", serializeRoom(room, member));
-  emitLobby();
+  // 房间状态变化仍需落盘；大厅列表只在成员/生命周期变化时显式广播。
+  saveRooms();
 }
 
 function replyError(socket, message) {
@@ -1253,6 +1383,7 @@ function joinSocket(socket, room, player) {
   addLog(room, `${player.name} 已连接`);
   socket.emit("board-meta", publicBoard());
   emitRoom(room);
+  emitLobby(); // 成员加入改变大厅人数与房主状态
 }
 
 function addPrivateLog(room, seat, text, tone = "battle") {
@@ -1353,7 +1484,7 @@ function finishByAdmin(room) {
   if(room.phase==='finished')return;
   room.aborted=true; room.phase='finished'; room.finishedAt=Date.now(); room.turn=null; room.undo=null; room.drawOffer=null;
   room.winner='管理员结束（不计分）';
-  addLog(room,'管理员结束比赛，本局不结算 Rating'); emitRoom(room);
+  addLog(room,'管理员结束比赛，本局不结算 Rating'); emitRoom(room); emitLobby();
 }
 
 function voteDraw(room,player,accept,offerId) {
@@ -1373,6 +1504,7 @@ function voteDraw(room,player,accept,offerId) {
   if(living.length&&living.every(p=>room.drawOffer.accepted.includes(p.seat))){
     room.drawOffer=null;room.drawn=true;room.phase='finished';room.finishedAt=Date.now();room.turn=null;room.undo=null;room.winner='和棋';
     addLog(room,'所有仍存活的参赛者同意和棋，本局不结算 Rating');
+    emitLobby(); // 终局状态变化需要刷新大厅
   }
   emitRoom(room);return null;
 }
@@ -1398,6 +1530,7 @@ function checkWinner(room) {
     room.finishedAt = Date.now();
     addLog(room, `${room.winner}获胜`, "success");
     settleRatings(room);
+    emitLobby(); // 终局状态变化需要刷新大厅
   }
 }
 
@@ -1424,6 +1557,7 @@ function enterRoom(socket, room, username) {
   socket.emit("board-meta", publicBoard());
   addLog(room, `${cleanName(username)} 进入了房间`);
   emitRoom(room);
+  emitLobby(); // 旁观人数变化
 }
 
 function resumeExistingMember(socket, room, username) {
@@ -1476,6 +1610,7 @@ function removeMember(room, socket, reason = "离开了房间", preserveArmy = f
   socket.data.roomCode = null;
   socket.data.seat = null;
   socket.data.spectator = false;
+  emitLobby(); // 成员离开改变大厅人数与房主状态
   return removedSeat;
 }
 
@@ -1594,6 +1729,7 @@ function applyMove(room, player, from, to) {
       room.drawn=true;room.autoDrawReason=drawReason;room.phase='finished';room.finishedAt=Date.now();
       room.turn=null;room.undo=null;room.drawOffer=null;room.winner='和棋';
       addLog(room,`${drawReason==='no-capture'?'连续 16 步无棋子阵亡':`总步数达到 ${room.initialPlayerCount*128}`}，自动和棋，本局不结算 Rating`);
+      emitLobby(); // 自动和棋也是终局生命周期变化
     }
     advanceTurn(room);
     if(room.undo&&undoHasCasualty(room))room.undo=null;
@@ -1687,7 +1823,7 @@ io.on("connection", (socket) => {
     const message = messages.find(m => m.id === payload.id);
     if (!message || message.recalled) return replyError(socket, '消息不存在');
     if (message.name !== socket.data.username) return replyError(socket, '只能撤回自己的消息');
-    if (Date.now() - message.time > 5 * 60 * 1000) return replyError(socket, '超过 5 分钟，无法撤回');
+    if (Date.now() - message.time > CHAT_RECALL_WINDOW_MS) return replyError(socket, '超过 5 分钟，无法撤回');
     message.text = '[已撤回]'; message.recalled = true; delete message.reactions;
     if (scope === 'lobby') { saveLobbyModeration(); broadcastChat(); }
     else emitRoom(room);
@@ -1696,13 +1832,13 @@ io.on("connection", (socket) => {
     const username = authSocket(socket, payload, true);
     if (!username) return replyError(socket, '请先登录账号');
     if (lobbyMutes.includes(username) || globalBans.includes(username)) return replyError(socket, '你已被大厅禁言或封禁');
-    const text = String(payload.text || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, 8000);
+    const text = cleanChatText(payload.text);
     if (!text) return;
     const message = { id: crypto.randomUUID(), name: username, admin: !!accounts[username]?.admin, text, time: Date.now() };
-    lobbyChat = [...lobbyChat, message].slice(-100);
+    lobbyChat = [...lobbyChat, message].slice(-MAX_CHAT_HISTORY);
     saveLobbyModeration();
     broadcastChat();
-    const mentions = new Set([...text.matchAll(/(?:^|[^A-Za-z0-9_\u4e00-\u9fff@])@([A-Za-z0-9_\u4e00-\u9fff]+)/g)].map(m => canonicalUsername(m[1])));
+    const mentions = parseMentions(text, canonicalUsername);
     for (const target of io.sockets.sockets.values()) {
       const session = sessions.get(target.data.authToken);
       if (session && session.expiresAt > Date.now() && session.username !== username && mentions.has(session.username)) {
@@ -1719,6 +1855,7 @@ io.on("connection", (socket) => {
     const error = botAPI.attach(room, seat, username);
     if (error) return replyError(socket, error);
     emitRoom(room);
+    emitLobby(); // BOT 数量变化
   });
 
   socket.emit("board-meta", publicBoard());
@@ -1774,6 +1911,16 @@ io.on("connection", (socket) => {
 
   socket.on("join-room", (payload = {}) => {
     const code = String(payload.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+    if (socket.data.roomCode) {
+      const currentRoom = rooms.get(socket.data.roomCode);
+      const { player } = playerForSocket(socket);
+      const isMember = !!player || !!currentRoom?.spectators.has(socket.id);
+      // 同一连接重复加入同一房间按成功处理：只回发当前状态，不重复落座或记日志。
+      if (code !== socket.data.roomCode || !currentRoom || !isMember) return replyError(socket, "你已经在房间中");
+      socket.emit("session", { code: currentRoom.code, token: player?.token || null, seat: player?.seat ?? null });
+      emitRoom(currentRoom);
+      return;
+    }
     const room = rooms.get(code);
     if (!room) return replyError(socket, "没有找到这个房间");
     const username = authSocket(socket, payload);
@@ -1820,6 +1967,7 @@ io.on("connection", (socket) => {
       if(!room.landlordCalling&&room.mode!=='landlord')room.pieces.push(...createModeArmy(room.mode,seat));
       socket.data.seat = seat;
       socket.emit("session", { code: room.code, token: existing.token, seat });
+      emitLobby(); // 座位调整影响房间摘要
     } else {
       if (room.phase === "playing" && !room.pieces.some((piece) => piece.owner === seat && piece.position)) return replyError(socket, "该方向已经退出对局");
       const player = makePlayer(seat, username, socket);
@@ -1847,6 +1995,7 @@ io.on("connection", (socket) => {
     addLog(room, `${name} 已离座，${room.phase === "playing" ? SEAT_NAMES[seat] + "棋子原位保留" : "转为观战"}`);
     if (room.phase === "playing" && room.turn === seat) advanceTurn(room);
     emitRoom(room);
+    emitLobby(); // 离座改变房间人数
   });
 
   socket.on("kick-member", ({ name,seat,memberId } = {}) => {
@@ -1875,6 +2024,7 @@ io.on("connection", (socket) => {
         room.privateLogs.delete(player.seat);
       }
       addLog(room, `${player.name} 被房主或管理员踢出房间`);
+      emitLobby(); // 直接移除离线成员或 BOT 时也要刷新大厅
     }
     if (room.phase === "playing" && removedSeat === room.turn) advanceTurn(room);
     emitRoom(room);
@@ -1947,12 +2097,12 @@ io.on("connection", (socket) => {
     const name = player?.name || socket.data.username;
     if (!name) return;
     if ((room.chatMuted || []).includes(socket.data.username) || globalBans.includes(socket.data.username)) return replyError(socket, '你已被房间禁言或封禁');
-    const text = String(payload.text || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim().slice(0, 8000);
+    const text = cleanChatText(payload.text);
     if (!text) return;
     const message = { id: crypto.randomUUID(), name, admin: !!accounts[socket.data.username]?.admin, text, time: Date.now() };
     room.chat.push(message);
-    room.chat = room.chat.slice(-100);
-    const mentions = new Set([...text.matchAll(/(?:^|[^A-Za-z0-9_\u4e00-\u9fff@])@([A-Za-z0-9_\u4e00-\u9fff]+)/g)].map(match => canonicalUsername(match[1])));
+    room.chat = room.chat.slice(-MAX_CHAT_HISTORY);
+    const mentions = parseMentions(text, canonicalUsername);
     for (const member of [...room.players, ...room.spectators.values()]) {
       const username = member.username || member.name;
       if (member.isBot || !member.socketId || member.socketId === socket.id ||
@@ -1967,7 +2117,7 @@ io.on("connection", (socket) => {
     if (!room || room.hostName !== socket.data.username) return replyError(socket, '只有房主可以修改房间名称');
     if(room.phase!=='setup')return replyError(socket,'开始对局后不能修改房间名称');
     if (typeof name !== 'string' || name.length > 40) return replyError(socket, '房间名称最多 40 字');
-    room.name = name.trim() || room.code; emitRoom(room);
+    room.name = name.trim() || room.code; emitRoom(room); emitLobby();
   });
   socket.on('configure-room', ({name,capacity,mode,visibility} = {}) => {
     const room=rooms.get(socket.data.roomCode);
@@ -1981,14 +2131,14 @@ io.on("connection", (socket) => {
     if(room.players.length>capacity)return replyError(socket,'当前落座人数超过目标人数，请先让多余玩家离座');
     if(typeof name!=='string'||name.length>40)return replyError(socket,'房间名称最多 40 字');
     const structureChanged=capacity!==room.capacity||mode!==room.mode,ruleChanged=structureChanged||visibility!==(room.visibility||'dark');
-    if(!ruleChanged){room.name=name.trim()||room.code;emitRoom(room);return;}
+    if(!ruleChanged){room.name=name.trim()||room.code;emitRoom(room);emitLobby();return;}
     const nextSeats=activeSeats(capacity),used=new Set();
     for(const player of room.players)if(nextSeats.includes(player.seat)&&!used.has(player.seat))used.add(player.seat);else player.seat=null;
     for(const player of room.players)if(!player.seat){player.seat=nextSeats.find(seat=>!used.has(seat));used.add(player.seat);}
     room.name=name.trim()||room.code;room.capacity=capacity;room.activeSeats=nextSeats;room.mode=mode;room.visibility=visibility;
     if(structureChanged){room.landlordSeat=null;room.landlordCalling=false;room.pieces=[];room.privateLogs=new Map();}
     for(const player of room.players){player.ready=false;player.eliminated=false;if(structureChanged&&mode!=='landlord')room.pieces.push(...createModeArmy(mode,player.seat));const target=player.socketId&&io.sockets.sockets.get(player.socketId);if(target){target.data.seat=player.seat;target.emit('session',{code:room.code,token:player.token,seat:player.seat});}}
-    addLog(room,'房主修改了房间设置，所有玩家需要重新完成布阵');emitRoom(room);
+    addLog(room,'房主修改了房间设置，所有玩家需要重新完成布阵');emitRoom(room);emitLobby();
   });
   socket.on('undo-move', () => {
     const {room, player} = playerForSocket(socket);
@@ -2106,7 +2256,7 @@ io.on("connection", (socket) => {
     if(room.mode==='landlord'&&!room.landlordSeat){
       if(room.players.some(p=>p.isBot))return replyError(socket,'斗地主不支持 BOT');
       const deal=createLandlordDeal(room.activeSeats);room.pieces=deal.pieces;room.landlordReserve=deal.reserve;
-      room.landlordCalling=true;room.players.forEach(p=>p.ready=false);addLog(room,'已随机发给每人 19 枚普通棋，开始抢地主；最先点击“抢地主”的玩家成为地主');emitRoom(room);return;
+      room.landlordCalling=true;room.players.forEach(p=>p.ready=false);addLog(room,'已随机发给每人 19 枚普通棋，开始抢地主；最先点击“抢地主”的玩家成为地主');emitRoom(room);emitLobby();return;
     }
     if (!room.players.every((item) => item.ready)) return replyError(socket, "仍有玩家没有准备");
     if(room.mode==='landlord')for(const piece of room.pieces)if(piece.type==='flag'&&piece.owner!==room.landlordSeat)piece.revealed=true;
@@ -2127,6 +2277,7 @@ io.on("connection", (socket) => {
     })) : null;
     addLog(room, "对局开始", "success");
     emitRoom(room);
+    emitLobby(); // 开局改变 phase/rated/ratingPool
   });
   socket.on('claim-landlord',()=>{
     const {room,player}=playerForSocket(socket);
@@ -2206,14 +2357,31 @@ io.on("connection", (socket) => {
 app.use('/api',(_req,res)=>res.status(404).json({error:'接口不存在'}));
 app.use((error,req,res,next)=>{console.error('请求失败:',error.message);if(!res.headersSent)res.status(500).json({error:'操作未保存，请稍后重试'});else next(error);});
 
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
-  try {
-    const results=await Promise.allSettled([saveRooms.flush(), saveAccounts.flush(), saveLobbyModeration.flush(), hosted?.flushSave?.()]);
-    if(results.some(r=>r.status==='rejected'))throw Error('存档失败');
-    process.exit(0);
-  } catch {
-    process.exit(1);
-  }
+let exitStarted = false;
+function finishShutdown(code) {
+  if (exitStarted) return;
+  exitStarted = true;
+  process.exitCode = code;
+  const force = setTimeout(() => process.exit(code), 2000);
+  force.unref();
+  server.close(() => { clearTimeout(force); process.exit(code); });
+}
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // 停止接收新连接与新 Socket.IO 会话，再落盘。
+  try { io.close(); } catch { /* 服务可能尚未监听 */ }
+  server.close();
+  (async () => {
+    try {
+      const results = await Promise.allSettled([saveRooms.flush(), saveAccounts.flush(), saveLobbyModeration.flush(), hosted?.flushSave?.()]);
+      if (results.some(r => r.status === 'rejected')) throw Error('存档失败');
+      finishShutdown(0);
+    } catch (error) {
+      console.error('[关停] 存档失败:', error);
+      finishShutdown(1);
+    }
+  })();
 });
 
 server.listen(PORT, "0.0.0.0", () => {

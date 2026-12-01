@@ -19,6 +19,7 @@ import {emojiGroups,emojis} from '/emojis.js';
 import {attachImages,composeImages,clearImages} from '/chat-images.js';
 import {avatarImage,messageTime} from '/avatars.js';
 import {colorRating} from '/rating-colors.js';
+import {mentionedNames} from '/mentions.js';
 
 let emojiPicker=null;
 function closeEmojiPicker(){emojiPicker?.remove();emojiPicker=null;}
@@ -72,7 +73,7 @@ function checkMentions(g){
  if(!seen||!mentionEnabled()||!('Notification'in window)||Notification.permission!=='granted')return;
  for(const m of g.chat){
   if(seen.has(m.id)||m.recalled||m.name===auth?.username)continue;
-  const names=[...m.text.matchAll(/(?:^|[^A-Za-z0-9_\u4e00-\u9fff@])@([A-Za-z0-9_\u4e00-\u9fff]+)/g)].map(x=>x[1].toLowerCase());
+  const names=mentionedNames(m.text);
   if(!names.includes(auth?.username?.toLowerCase()))continue;
   try{const n=new Notification(localStorage.getItem('junqi-language')==='en'?'Junqi: You Were Mentioned':'四国军棋：有人 @ 你',{body:`${m.name}：${m.text}`,tag:`junqi-mention-group-${g.id}`});n.onclick=()=>{window.focus();input.focus();n.close();};}catch{}
  }

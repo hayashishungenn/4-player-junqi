@@ -13,11 +13,17 @@ export function resetRoomsOnce(file){
  const marker=file+'.reset-2.5.11';
  if(fs.existsSync(marker)&&fs.readFileSync(marker,'utf8')==='done')return;
  atomicWrite(marker,'pending');
- const empty=JSON.stringify({version:1,rooms:[]});
- atomicWrite(file,empty);atomicWrite(file+'.bak',empty);
- try{fs.unlinkSync(file+'.tmp');}catch(e){if(e.code!=='ENOENT')throw e;}
+ // 已有合法且含房间的存档说明数据仍在用；只落 marker，不再清空历史。
+ const hasRooms=[file,file+'.bak'].some(candidate=>{
+  try{return validArchive(fs.readFileSync(candidate,'utf8')).rooms.length>0;}catch{return false;}
+ });
+ if(!hasRooms){
+  const empty=JSON.stringify({version:1,rooms:[]});
+  atomicWrite(file,empty);atomicWrite(file+'.bak',empty);
+  try{fs.unlinkSync(file+'.tmp');}catch(e){if(e.code!=='ENOENT')throw e;}
+ }
  atomicWrite(marker,'done');
- console.warn('[持久化] 已完成一次性对局历史清理（2.5.11），账号及其他数据不受影响');
+ if(!hasRooms)console.warn('[持久化] 已完成一次性对局历史清理（2.5.11），账号及其他数据不受影响');
 }
 export function writeRoomsArchive(file,body){
  validArchive(body);

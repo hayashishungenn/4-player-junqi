@@ -5,7 +5,7 @@ import {runBatch,installBatch,addSelection} from '../public/admin-batch.js';
 import {copySourceButton,renderMutedUsers} from '../public/chat-controls.js';
 
 class Element{
-  constructor(tag){this.tag=tag;this.children=[];this.checked=false;this.disabled=false;this.attributes={};}
+  constructor(tag){this.tag=tag;this.children=[];this.checked=false;this.disabled=false;this.attributes={};this.dataset={};}
   append(...nodes){this.children.push(...nodes);}
   prepend(...nodes){this.children.unshift(...nodes);}
   replaceChildren(...nodes){this.children=nodes;}
@@ -31,7 +31,7 @@ test('copy uses exact Markdown and LaTeX source; mute control shared',async()=>{
  const text='**粗体**\n$$a^2+b^2$$\n![](https://example.com/a.png)';let copied;
  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{clipboard:{writeText:async value=>copied=value}}});
  const button=copySourceButton(text);await button.onclick();assert.equal(copied,text);assert.equal(button.textContent,'已复制');
- const panel=new Element('div');let target;renderMutedUsers(panel,['alice'],u=>target=u);assert.equal(panel.children[0],'已禁言：');panel.children[1].onclick();assert.equal(target,'alice');renderMutedUsers(panel,[],()=>{});assert.equal(panel.hidden,true);
+ const panel=new Element('div');let target;renderMutedUsers(panel,['alice'],u=>target=u);assert.equal(panel.children[0],'已禁言：');panel.querySelectorAll('button,input,select')[0].onclick();assert.equal(target,'alice');renderMutedUsers(panel,[],()=>{});assert.equal(panel.hidden,true);
 });
 test('chat UI removes global mute entry; group shares home container and muted placement',()=>{
  const read=n=>fs.readFileSync(new URL('../public/'+n,import.meta.url),'utf8');

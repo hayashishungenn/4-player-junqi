@@ -3,6 +3,9 @@ const encoder=new TextEncoder(),decoder=new TextDecoder();
 const b64=bytes=>{let text='';for(let i=0;i<bytes.length;i+=32768)text+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(text);};
 const bytes=text=>Uint8Array.from(atob(text),c=>c.charCodeAt(0));
 const nativeFetch=window.fetch.bind(window);
+const received=new Map();
+// 按通道标识缓存密钥：HTTP 轮换后，旧 socket 仍会用握手时的通道封包。
+const channels=new Map();
 let pending;
 async function responseJson(response,source){const text=await response.text();try{return JSON.parse(text);}catch{const html=/^\s*</.test(text);throw Error(`${source}返回了${html?'网页':'无效数据'}（HTTP ${response.status}），请确认 Node 服务仍在运行并检查 Cloudflare Tunnel`);}}
 async function channel(){
@@ -12,22 +15,32 @@ async function channel(){
     const response=await nativeFetch('/api/crypto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({publicKey:await crypto.subtle.exportKey('jwk',pair.publicKey)})});
     const info=await responseJson(response,'加密连接接口');if(!response.ok)throw Error(info.error);
     const raw=await crypto.subtle.decrypt({name:'RSA-OAEP'},pair.privateKey,bytes(info.key));
-    return {id:info.id,key:await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])};
+    const active={id:info.id,key:await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])};
+    channels.set(active.id,active);return active;
   })().catch(error=>{pending=null;throw error;});
   return pending;
 }
-async function seal(value){
-  const c=await channel(),iv=crypto.getRandomValues(new Uint8Array(12));
+async function seal(value,active){
+  const c=active||await channel(),iv=crypto.getRandomValues(new Uint8Array(12));
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode('client-v1')},c.key,encoder.encode(JSON.stringify({...value,time:Date.now(),nonce:crypto.randomUUID()})));
   return {id:c.id,iv:b64(iv),data:b64(new Uint8Array(data))};
 }
-const received=new Map();
-async function open(packet){
-  const c=await channel(),message=JSON.parse(decoder.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(packet.iv),additionalData:encoder.encode('server-v1')},c.key,bytes(packet.data))));
-  if(Math.abs(Date.now()-message.time)>120000||received.has(message.nonce))throw Error('响应过期或重复');
-  for(const [id,time]of received)if(Date.now()-time>120000)received.delete(id);
-  received.set(message.nonce,Date.now());return message.value;
+async function openWithChannel(packet,active){
+  const current=active||await channel();
+  let lastError;
+  // 先试当前通道，再试已知旧通道：前者用于普通响应，后者用于识别已轮换的 socket。
+  for(const candidate of [current,...[...channels.values()].filter(item=>item!==current)]){
+    try{
+      const message=JSON.parse(decoder.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(packet.iv),additionalData:encoder.encode('server-v1')},candidate.key,bytes(packet.data))));
+      if(Math.abs(Date.now()-message.time)>120000||received.has(message.nonce))throw Error('响应过期或重复');
+      for(const [id,time]of received)if(Date.now()-time>120000)received.delete(id);
+      received.set(message.nonce,Date.now());
+      return {value:message.value,channel:candidate};
+    }catch(error){lastError=error;}
+  }
+  throw lastError||Error('响应解密失败');
 }
+async function open(packet,active){return (await openWithChannel(packet,active)).value;}
 export async function secureFetch(url,options={},retry=true){
   const target=new URL(url,location.href);
   if(target.origin!==location.origin||!target.pathname.startsWith('/api/'))return nativeFetch(url,options);
@@ -39,19 +52,40 @@ export async function secureFetch(url,options={},retry=true){
 }
 window.fetch=secureFetch;
 export function secureSocket(){
-  const socket=io({autoConnect:false,transports:['websocket','polling'],auth:async done=>{try{done({id:(await channel()).id,proof:await seal({kind:'socket'})});}catch(error){alert(error.message);}}});
+  let socketChannel=null,rotating=false,reconnectTimer=null;
+  const socket=io({autoConnect:false,transports:['websocket','polling'],auth:async done=>{try{
+    const active=await channel();
+    // socket 的密钥在握手时固定，不随 HTTP 通道轮换而改变。
+    socketChannel=active;
+    done({id:active.id,proof:await seal({kind:'socket'},active)});
+  }catch(error){alert(error.message);}}});
   const emit=socket.emit.bind(socket);
-  socket.on('connect_error',()=>{pending=null;setTimeout(()=>socket.connect(),1500);});
+  socket.on('connect_error',()=>{pending=null;if(!reconnectTimer)reconnectTimer=setTimeout(()=>{reconnectTimer=null;socket.connect();},1500);});
+  socket.on('connect',()=>{rotating=false;});
   let outbound=Promise.resolve(),inbound=Promise.resolve();
-  socket.on('sealed',packet=>{const connectionId=socket.id;inbound=inbound.then(async()=>{const value=await open(packet);dispatchSecureEvent(socket,value,connectionId);}).catch(()=>socket.disconnect());});
+  socket.on('sealed',packet=>{
+    const connectionId=socket.id;
+    inbound=inbound.then(async()=>{
+      const pinned=socketChannel;
+      const {value,channel:used}=await openWithChannel(packet,pinned);
+      if(used!==pinned){
+        // 通道已轮换：旧 socket 解密出的包属于旧通道，改用新通道重新握手而不是永久断开。
+        if(!rotating){rotating=true;socket.disconnect();socket.connect();}
+        return;
+      }
+      if(socket.connected&&socket.id!==connectionId)return;
+      dispatchSecureEvent(socket,value,connectionId);
+    }).catch(()=>socket.disconnect());
+  });
   socket.emit=(event,...args)=>{
     const flags={...socket.flags};socket.flags={};
     const ack=typeof args.at(-1)==='function'?args.pop():null;
     outbound=outbound.then(async()=>{
-      const packet=await seal({kind:'event',event,args});socket.flags=flags;
+      const active=socketChannel||await channel();
+      const packet=await seal({kind:'event',event,args},active);socket.flags=flags;
       if(ack)emit('sealed',packet,(...values)=>{
-        if(flags.timeout!==undefined){const[error,value]=values;if(error)return ack(error);open(value).then(v=>ack(null,...v.args)).catch(ack);}
-        else open(values[0]).then(v=>ack(...v.args));
+        if(flags.timeout!==undefined){const[error,value]=values;if(error)return ack(error);open(value,active).then(v=>ack(null,...v.args)).catch(ack);}
+        else open(values[0],active).then(v=>ack(...v.args)).catch(ack);
       });else emit('sealed',packet);
     }).catch(error=>{if(ack)ack(error);else alert(error.message);});return socket;
   };

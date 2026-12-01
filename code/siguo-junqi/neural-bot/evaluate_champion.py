@@ -31,7 +31,7 @@ def load_policy(model_path, board, device, hidden):
     model = GraphPolicyValue(encoder.feature_size, hidden).to(device)
     path = Path(model_path)
     if path.exists():
-        saved = torch.load(path, map_location=device, weights_only=False)
+        saved = torch.load(path, map_location=device, weights_only=True)
         if saved.get("nodes") != [n["id"] for n in encoder.nodes]:
             raise RuntimeError("模型棋盘结构与环境不一致")
         model.load_state_dict(saved["model"])

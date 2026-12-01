@@ -69,7 +69,7 @@ class Trainer:
     def load(self):
         if not self.model_path.exists():
             return
-        saved = torch.load(self.model_path, map_location=self.device, weights_only=False)
+        saved = torch.load(self.model_path, map_location=self.device, weights_only=True)
         expected = [node["id"] for node in self.encoder.nodes]
         if saved.get("nodes") != expected:
             raise RuntimeError("模型棋盘结构与本地规则不一致")

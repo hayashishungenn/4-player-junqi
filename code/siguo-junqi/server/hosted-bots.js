@@ -6,6 +6,15 @@ import { Worker } from 'node:worker_threads';
 import { createServer } from 'node:http';
 import { debouncedWriter } from './persist.js';
 
+// 托管 BOT 的思考预算下限：1ms 连 Worker 启动、进程间通信与内部 HTTP 往返都覆盖不了，
+// 会让程序几乎必然超时或来不及返回合法着法；至少保留 25ms 给一次调用完成的机会。
+export function thinkBudgetMs(state, drawOnly = false) {
+  if (drawOnly) return 500;
+  if (state.phase !== 'playing') return 1500;
+  // 极端情况下 deadline 与 serverTime 只差几毫秒，这里不能退化为 Math.max(1, ...)。
+  return Math.max(25, state.deadline - state.serverTime - 650);
+}
+
 // One saved program may own many seats. Every seat gets a fresh JS worker and memory.
 export function installHostedBots({ app, accounts, sessions, server, filename }) {
   // A private loopback transport keeps hosted programs independent of public TLS.
@@ -117,7 +126,7 @@ export function installHostedBots({ app, accounts, sessions, server, filename })
       if (job.cancelled || (state.eliminated&&!drawPending) || state.phase === 'finished') return;
       if ((state.phase === 'setup' && state.ready) || (state.phase === 'playing' && state.turn !== state.viewerSeat&&!drawPending)) return;
       const drawOnly=!!drawPending&&(state.eliminated||state.turn!==state.viewerSeat);
-      const budgetMs = drawOnly?500:state.phase === 'playing' ? Math.max(1, state.deadline - state.serverTime - 650) : 1500;
+      const budgetMs = thinkBudgetMs(state, drawOnly);
       if (workers >= maxWorkers) return;
       const result = await run(program.source, { ...state, drawOnly, memory, programPrepared: !!prepared, thinkTimeMs: Math.max(1, budgetMs - 150) }, false, budgetMs, job);
       if (job.cancelled || !enabled(username)) return;

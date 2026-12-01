@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {Table,STAGES} from './holdem-engine.js';
 import {atomicWrite} from './room-archive.js';
 import {emojis} from '../public/emojis.js';
+import {CHAT_RATE_LIMIT_MS,CHAT_RECALL_WINDOW_MS,MAX_CHAT_HISTORY,MAX_CHAT_LENGTH} from './chat-text.js';
 import {ChipBank,chipInteger,beijingDay} from './holdem-bank.js';
 
 export function installHoldem(app,{accounts,authorize,profile,saveAccounts,canonicalUsername,isAdmin,changeChat,groupCan,isGloballyMuted,dataDir,onAccountChange,canCreateRoom,useRoomQuota}){
@@ -56,11 +57,11 @@ export function installHoldem(app,{accounts,authorize,profile,saveAccounts,canon
   else throw error('未知操作');save();res.json(view(r,n));
  });
  function canChat(n,r){if(!groupCan(n,'chat'))throw error('你所在分组已暂停聊天功能',403);if(isGloballyMuted(n)||r.muted.includes(n))throw error('你已被禁言',403);}
- route('post','/api/holdem/rooms/:id/chat',(req,res)=>{const n=user(req),r=room(req,n);canChat(n,r);const value=text(req.body.text,8000),recent=r.chat.at(-1);if(recent?.name===n&&Date.now()-recent.time<700)throw error('请求过于频繁',429);r.chat.push({id:crypto.randomUUID(),name:n,text:value,time:Date.now()});r.chat=r.chat.slice(-100);save();res.json({ok:true});});
+ route('post','/api/holdem/rooms/:id/chat',(req,res)=>{const n=user(req),r=room(req,n);canChat(n,r);const value=text(req.body.text,MAX_CHAT_LENGTH),recent=r.chat.at(-1);if(recent?.name===n&&Date.now()-recent.time<CHAT_RATE_LIMIT_MS)throw error('请求过于频繁',429);r.chat.push({id:crypto.randomUUID(),name:n,text:value,time:Date.now()});r.chat=r.chat.slice(-MAX_CHAT_HISTORY);save();res.json({ok:true});});
  route('post','/api/holdem/rooms/:id/chat-action',(req,res)=>{
   const n=user(req),r=room(req,n),b=req.body||{},m=r.chat.find(m=>m.id===b.id);
   if(b.action==='react'){canChat(n,r);if(!m||m.recalled||!emojis.includes(b.emoji))throw error('无效操作');m.reactions||={};const users=m.reactions[b.emoji]||=[];const i=users.indexOf(n);if(i<0)users.push(n);else users.splice(i,1);if(!users.length)delete m.reactions[b.emoji];}
-  else if(b.action==='recall-own'){if(!m||m.name!==n||Date.now()-m.time>300000)throw error('超过 5 分钟，无法撤回');m.text='';m.recalled=true;delete m.reactions;}
+  else if(b.action==='recall-own'){if(!m||m.name!==n||Date.now()-m.time>CHAT_RECALL_WINDOW_MS)throw error('超过 5 分钟，无法撤回');m.text='';m.recalled=true;delete m.reactions;}
   else{owner(req,r,n);if(!['mute','unmute','delete'].includes(b.action))throw error('无效操作');const message=changeChat(r.chat,r.muted,{...b,username:b.username?canonicalUsername(b.username):undefined},isAdmin(req)?3:1,n);if(message)throw error(message);}save();res.json({ok:true});
  });
  route('get','/api/admin/holdem',(req,res)=>{if(!isAdmin(req))throw error('需要管理员权限',403);res.json({config:bank.config,audit:bank.audit.slice(-200).reverse(),accounts:Object.keys(accounts).filter(n=>accounts[n].type!=='bot'&&accounts[n].status!=='pending').map(username=>({username,...profile(username),...(bank.wallets[username]?wallet(username):{balance:0,tableChips:0,committed:0,total:0})})),rooms:[...rooms.values()].map(detail),bytes:fs.existsSync(file)?fs.statSync(file).size:0});});
@@ -84,5 +85,7 @@ export function installHoldem(app,{accounts,authorize,profile,saveAccounts,canon
  transaction(()=>{bank.syncAll();if(archive?.version!==2)save();});
  synchronizedDay=beijingDay(Date.now());
  const timer=setInterval(()=>{try{syncDay();const now=Date.now();const changed=[...rooms.values()].filter(r=>[...r.members].some(n=>!permitted(n))||(STAGES.includes(r.table.phase)&&r.table.deadline<=now));if(!changed.length)return;transaction(()=>{for(const r of changed){for(const n of [...r.members])if(!permitted(n))remove(n);const t=r.table;if(STAGES.includes(t.phase)&&t.deadline<=now){const p=t.players[t.turn];if(p)t.action(p.id,p.bet>=t.current?'check':'fold');}}});}catch(e){console.error('[holdem]',e.message);}},1000);timer.unref();
- return {rooms,remove:n=>transaction(()=>remove(n)),canEnter:(n,s)=>s.startsWith('holdem:')&&permitted(n)&&!!rooms.get(s.slice(7))?.members.has(n),isMuted:(n,s)=>isGloballyMuted(n)||!!rooms.get(s.slice(7))?.muted.includes(n),close:()=>clearInterval(timer)};
+ // 限流与在线标记按分钟回收，避免长期运行时无界累积。
+ const sweep=setInterval(()=>{const now=Date.now();for(const [name,value] of limits)if(now-value.time>60000)limits.delete(name);for(const [name,time] of seen)if(now-time>60000)seen.delete(name);},60000);sweep.unref();
+ return {rooms,remove:n=>transaction(()=>remove(n)),canEnter:(n,s)=>s.startsWith('holdem:')&&permitted(n)&&!!rooms.get(s.slice(7))?.members.has(n),isMuted:(n,s)=>isGloballyMuted(n)||!!rooms.get(s.slice(7))?.muted.includes(n),close:()=>{clearInterval(timer);clearInterval(sweep);}};
 }

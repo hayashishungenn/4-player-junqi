@@ -28,6 +28,7 @@ let boardMeta = null;
 let state = null;
 let selected = null;
 let awaitingRoom = false;
+let joinRequested = false; // 地址栏房间的加入请求幂等闩，避免 connect 与 /api/me 重复触发
 let auth = null;
 let mentionNotifications = localStorage.getItem('junqi-mention-notifications') === '1';
 const mentionButton = $('#mention-notifications');
@@ -155,10 +156,17 @@ function setSession(session) {
 function clearSession() {
   sessionStorage.removeItem("junqi-session");
 }
+// 只有房间不存在或凭据失效才删除本地座位凭据；重复加入被拒时必须保留，以便重连恢复座位。
+const sessionInvalidMessages = ["没有找到这个房间", "房间不存在", "登录或加密连接已失效", "登录已失效", "请先登录账号"];
+function isSessionInvalidError(message) {
+  return typeof message === "string" && sessionInvalidMessages.some(text => message.includes(text));
+}
 function joinAddressRoom() {
+  if (joinRequested) return;
   const code = /^\/room\/([A-Za-z0-9]{6})\/?$/.exec(location.pathname)?.[1];
   if (!code || !auth?.token || !socket.connected) return;
   const saved = getSession();
+  joinRequested = true;
   awaitingRoom = true;
   socket.emit('join-room', { code: code.toUpperCase(), authToken: auth.token, token: saved?.code === code.toUpperCase() ? saved.token : undefined });
 }
@@ -272,6 +280,7 @@ socket.on("connect", () => {
 });
 
 socket.on("disconnect", () => {
+  joinRequested = false;
   $("#connection-dot").classList.remove("online");
   $("#connection-text").textContent = "连接已断开，正在重试";
   if (state) showToast("与服务器断开，正在自动重连");
@@ -306,15 +315,17 @@ socket.on("room-state", (nextState) => {
 });
 
 socket.on("game-error", (message) => {
+  joinRequested = false;
   if (awaitingRoom) {
     awaitingRoom = false;
-    clearSession();
+    if (isSessionInvalidError(message)) clearSession();
   }
   showToast(message);
 });
 
 socket.on("session-replaced", () => showToast("此座位已在另一个页面连接"));
 function exitClosedRoom(message) {
+  joinRequested = false;
   clearSession(); state = null; selected = null; closeMarkMenu();
   gameScreen.classList.add("hidden"); entryScreen.classList.remove("hidden");
   $('#chat-list').closest('.chat-panel').classList.remove('chat-expanded');

@@ -89,3 +89,54 @@ test('一致信息视角：对手真实暗子身份不影响评分结果', () =>
   assert.ok(!text.includes('"type"'));
   assert.ok(!text.includes('mine'));
 });
+
+test('零采样必须标为未分析，不得谎称实际着法最佳', () => {
+  const room = position([
+    piece('a', 'north', 'engineer', 'south-4-1'),
+    piece('f', 'south', 'flag', 'south-5-1'),
+    piece('own', 'north', 'flag', 'north-5-1'),
+    piece('enemy', 'south', 'army', 'north-4-1'),
+  ]);
+  const result = evaluateMoveSet(botView(room, 'north'), { from: 'south-4-1', to: 'south-5-1' }, [],
+    { samples: 0, rng: seeded(3) });
+  assert.equal(result.samples, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.errorClass, 'unanalyzed');
+  assert.match(result.explanation, /未完成任何批次/);
+});
+
+test('采样完成但实战着法无法比较时标为未分析，不静默给出分差 0', () => {
+  const room = position([
+    piece('a', 'north', 'engineer', 'south-4-1'),
+    piece('f', 'south', 'flag', 'south-5-1'),
+    piece('own', 'north', 'flag', 'north-5-1'),
+    piece('enemy', 'south', 'army', 'north-4-1'),
+  ]);
+  // 己方军旗不可移动，该实战着法不在合法候选集里：有采样但无法比较。
+  const illegal = { from: 'north-5-1', to: 'north-4-1' };
+  const result = evaluateMoveSet(botView(room, 'north'), illegal, [],
+    { samples: 4, budgetMs: 1, rng: seeded(5) });
+  assert.ok(result.samples > 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.actual, null);
+  assert.equal(result.errorClass, 'unanalyzed');
+  assert.notEqual(result.errorClass, 'none');
+  assert.equal(result.unanalyzedReason, 'uncompared-move');
+  assert.match(result.explanation, /未能比较/);
+  assert.match(result.explanation, /已完成 4 批采样/);
+});
+
+test('固定样本数时同 seed 报告逐字段一致', () => {
+  const room = position([
+    piece('a', 'north', 'engineer', 'south-4-1'),
+    piece('f', 'south', 'flag', 'south-5-1'),
+    piece('own', 'north', 'flag', 'north-5-1'),
+    piece('enemy', 'south', 'army', 'north-4-1'),
+  ]);
+  const move = { from: 'south-4-1', to: 'south-5-1' };
+  const options = { samples: 6, budgetMs: 1, rng: seeded(21) };
+  const a = evaluateMoveSet(botView(room, 'north'), move, [], options);
+  const b = evaluateMoveSet(botView(room, 'north'), move, [], options);
+  const strip = result => { const { elapsedMs, ...rest } = result; return rest; };
+  assert.deepEqual(strip(a), strip(b));
+});

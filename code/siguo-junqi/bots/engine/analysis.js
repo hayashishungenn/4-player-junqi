@@ -76,9 +76,13 @@ function explain(view, best, actual, actualMove, loss) {
 export function evaluateMoveSet(view, actualMove = null, history = [], options = {}) {
   const {
     budgetMs = 1200, maxCandidates = 14, maxSamples = 48, rng = Math.random,
+    samples: fixedSamples = null,
   } = options;
+  // 显式固定样本数时不受墙上时钟截断，保证同 seed 的报告逐字段可复现。
+  const deterministic = Number.isFinite(fixedSamples) && fixedSamples >= 0;
+  const sampleCap = deterministic ? Math.min(fixedSamples, maxSamples) : maxSamples;
   const started = Date.now();
-  const deadline = started + Math.max(1, budgetMs);
+  const deadline = deterministic ? Infinity : started + Math.max(1, budgetMs);
   const legal = legalBotMoves(view);
   const base = {
     ok: false, infoView: 'dark', candidates: [], best: null, actual: null,
@@ -108,11 +112,13 @@ export function evaluateMoveSet(view, actualMove = null, history = [], options =
   if (actualLegal && !candidates.some(m => moveKey(m) === moveKey(actualLegal))) candidates.push(actualLegal);
 
   const stats = candidates.map(() => ({ sum: 0, square: 0, worst: Infinity, n: 0 }));
-  let samples = 0, maxDepth = 0;
-  while (Date.now() < deadline && samples < Math.max(1, maxSamples)) {
+  let samples = 0, maxDepth = 0, nullAttempts = 0;
+  while (samples < sampleCap && (deterministic || Date.now() < deadline)) {
     const sampled = samplePosition(view, domains, rng, Math.min(deadline, Date.now() + 120));
     if (!sampled) {
-      if (samples === 0 && Date.now() < deadline - 130) continue;
+      // 固定样本模式下 deadline=Infinity，失败的抽样不能用墙钟兜底；限制连续失败次数，
+      // 否则不可满足的暗子约束会让整局分析永远卡住。
+      if (samples === 0 && (deterministic ? ++nullAttempts <= 32 : Date.now() < deadline - 130)) continue;
       break;
     }
     const depth = samples < 4 ? 2 : samples < 12 ? 3 : 4;
@@ -153,7 +159,16 @@ export function evaluateMoveSet(view, actualMove = null, history = [], options =
   const best = evaluated[0] || null;
   const actual = actualMove ? evaluated.find(e => e.from === actualMove.from && e.to === actualMove.to) || null : null;
   const scoreLoss = best && actual ? Math.max(0, Number((best.score - actual.score).toFixed(2))) : 0;
-  const errorClass = actual ? classifyLoss(scoreLoss) : 'none';
+  // 未分析必须显式标注：零采样没有评分，采样完成但实战着法不在候选集也无法比较，
+  // 两者都不能以 ok=false + 'none' + scoreLoss=0 的形式伪装成“没有问题”的成功。
+  const unanalyzedReason = !samples ? 'no-samples' : !actual ? 'uncompared-move' : null;
+  const ok = !unanalyzedReason;
+  const errorClass = unanalyzedReason ? 'unanalyzed' : classifyLoss(scoreLoss);
+  const explanation = unanalyzedReason === 'no-samples'
+    ? `采样预算内未完成任何批次，未产生可比较评分。${CALIBRATION_NOTE}`
+    : unanalyzedReason === 'uncompared-move'
+      ? `已完成 ${samples} 批采样，但实战着法不是当前暗棋视角下的合法候选，未能比较，未产生可比较评分。${CALIBRATION_NOTE}`
+      : explain(view, best, actual, actualMove, scoreLoss);
 
   // 覆盖率与四类着法区分（P10 校准）：
   // - bestCandidate：根先验排序第一的着法（廉价启发式，非搜索结论）。
@@ -174,9 +189,8 @@ export function evaluateMoveSet(view, actualMove = null, history = [], options =
   };
 
   return {
-    ...base, ok: !!actual, candidates: evaluated, best, actual,
-    scoreLoss, errorClass, samples, depth: maxDepth,
-    elapsedMs: Date.now() - started, coverage, moveClasses,
-    explanation: explain(view, best, actual, actualMove, scoreLoss),
+    ...base, ok, candidates: evaluated, best, actual,
+    scoreLoss, errorClass, samples, depth: maxDepth, unanalyzedReason,
+    elapsedMs: Date.now() - started, coverage, moveClasses, explanation,
   };
 }

@@ -219,7 +219,7 @@ class NeuralBot:
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.args.learning_rate, weight_decay=1e-4)
         path = Path(self.args.model)
         if path.exists():
-            saved = torch.load(path, map_location=self.device, weights_only=False)
+            saved = torch.load(path, map_location=self.device, weights_only=True)
             if saved.get("nodes") != [n["id"] for n in self.encoder.nodes]:
                 raise RuntimeError("模型棋盘结构与服务器不一致")
             self.model.load_state_dict(saved["model"])

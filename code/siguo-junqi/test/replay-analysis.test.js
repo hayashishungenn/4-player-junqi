@@ -89,3 +89,52 @@ test('空棋谱稳健返回', () => {
   assert.equal(report.moves.length, 0);
   assert.ok(report.warnings.some(w => w.includes('没有局面帧')));
 });
+
+test('已淘汰座位的死子留在帧里也不会让整局分析抛异常', () => {
+  const replay = winningReplay();
+  replay.frames[0].state.players = [{ seat: 'north' }, { seat: 'south', eliminated: true }];
+  replay.frames[0].state.pieces.push(piece('dead', 'south', 'bomb', null, { revealed: false }));
+  const report = analyzeReplay(replay, { budgetMs: 250, mode: 'ffa', seed: 13 });
+  assert.equal(report.moves.length, 1);
+  assert.notEqual(report.moves[0].analysis.errorClass, 'unknown');
+});
+
+test('报告带机器可读状态、告警码与覆盖度', () => {
+  const complete = winningReplay();
+  complete.frames = [complete.frames[0]];
+  complete.logs[0].frameIndex = 0;
+  const ready = analyzeReplay(complete, { budgetMs: 350, mode: 'ffa', seed: 3 });
+  assert.equal(ready.status, 'ready');
+  assert.deepEqual(ready.warningCodes, []);
+  assert.equal(ready.coverage.limited, false);
+  assert.equal(ready.coverage.totalMoves, 1);
+  const partial = analyzeReplay(winningReplay(), { budgetMs: 50, mode: 'ffa', seed: 3 });
+  assert.ok(['ready', 'partial'].includes(partial.status));
+  assert.ok(Array.isArray(partial.warningCodes));
+  const missing = analyzeReplay({ version: 1, frames: [], logs: [] }, { budgetMs: 10 });
+  assert.equal(missing.status, 'missing');
+  assert.ok(missing.warningCodes.includes('missing-frames'));
+  assert.equal(missing.coverage.limited, false);
+});
+
+test('未比较步产生告警码、状态 partial 且从已分析步数扣除', () => {
+  const replay = winningReplay();
+  replay.frames = [replay.frames[0]];
+  replay.logs[0].frameIndex = 0;
+  // 己方军旗不能移动：走子记录与局面帧不匹配，采样能完成但无法比较实战着法。
+  replay.logs[0].from = 'north-5-1';
+  replay.logs[0].to = 'north-4-1';
+  const report = analyzeReplay(replay, { budgetMs: 600, mode: 'ffa', seed: 3 });
+  const move = report.moves[0];
+  assert.equal(move.analysis.ok, false);
+  assert.equal(move.analysis.errorClass, 'unanalyzed');
+  assert.ok(move.analysis.samples > 0, '应已采样，才能与预算耗尽区分');
+  assert.ok(report.warningCodes.includes('uncompared-move'));
+  assert.ok(report.warnings.some(w => w.includes('未能比较实战着法')));
+  assert.ok(!report.warningCodes.includes('budget-exhausted'), '不应误报为预算耗尽');
+  assert.deepEqual(Object.keys(report.coverage).sort(), ['analyzedMoves', 'limited', 'totalMoves']);
+  assert.equal(report.coverage.analyzedMoves, 0);
+  assert.equal(report.coverage.totalMoves, 1);
+  assert.equal(report.coverage.limited, true);
+  assert.equal(report.status, 'partial');
+});

@@ -52,7 +52,10 @@ export function inferDomains(view) {
 export function samplePosition(view, domains, rng = Math.random, deadline = Infinity) {
   const records = view.records || view.pieces;
   const chosen = new Map();
-  const counts = new Map(view.activeSeats.map(s => [s, Object.fromEntries(types.map(t => [t, PIECE_INFO[t].count]))]));
+  // 已淘汰座位的棋子仍作为 position=null 的记录留在帧里；库存必须覆盖它们，
+  // 否则采样时 counts.get(owner) 为 undefined 会让整份复盘分析抛 TypeError。
+  const owners = new Set([...(view.activeSeats || []), ...records.map(p => p.owner)]);
+  const counts = new Map([...owners].map(s => [s, Object.fromEntries(types.map(t => [t, PIECE_INFO[t].count]))]));
   const byId = new Map(records.map(p => [p.id, p]));
   const compatible = (id, type) => (view.battles || []).every(b => {
     if (b.attacker === id && chosen.has(b.defender)) return resolveBattle({ type }, { type: chosen.get(b.defender) }) === b.outcome;

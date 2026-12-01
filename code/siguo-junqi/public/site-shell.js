@@ -1,5 +1,5 @@
 import '/secure.js';
-import {language,setLanguage,localize,translateText} from './i18n.js';
+import {language,setLanguage,localize,translateText,originalDocumentHtml} from './i18n.js';
 import {colorRating, colorUnrated} from './rating-colors.js';
 const pokerRoom=/^\/(?:ddz|holdem)\/room\//.test(location.pathname);
 const ddzSite=/^\/ddz(?:\/|$)/.test(location.pathname);
@@ -56,10 +56,14 @@ let serverOffset=null;const clock=footer.querySelector('time');
 function updateClock(){if(serverOffset===null){clock.textContent='—';return;}const date=new Date(Date.now()+serverOffset);clock.dateTime=date.toISOString();clock.textContent=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(date)+' (UTC+8)';}
 async function syncClock(){try{const start=Date.now(),response=await fetch('/api/time',{cache:'no-store'});if(!response.ok)return;const {serverTime}=await response.json();if(Number.isFinite(serverTime))serverOffset=serverTime-(start+Date.now())/2;}catch{}updateClock();}
 syncClock();setInterval(updateClock,1000);setInterval(syncClock,60000);
-let documentGeneration=0;const originalDocument=document.querySelector('main.document-shell')?.innerHTML;
+let documentGeneration=0;const documentNames={'/rules.html':'rules','/bot-api.html':'bot-api'};
+const documentMain=documentNames[location.pathname]?document.querySelector('main.document-shell'):null;
+// 文档正文的语言只由 localizeDocument 切换；打上标记避免 i18n 观察器把中文原文改成英文。
+if(documentMain)documentMain.dataset.noI18n='';
+const originalDocument=documentMain?originalDocumentHtml(documentMain):undefined;
 async function localizeDocument(){
-  const generation=++documentGeneration;const names={'/rules.html':'rules','/bot-api.html':'bot-api'};const name=names[location.pathname];if(!name)return;const main=document.querySelector('main.document-shell');if(!main)return;
-  if(language()==='zh'){main.innerHTML=originalDocument;localize(main);return;}
+  const generation=++documentGeneration;const name=documentNames[location.pathname];if(!name)return;const main=document.querySelector('main.document-shell');if(!main)return;
+  if(language()==='zh'){if(originalDocument!==undefined)main.innerHTML=originalDocument;localize(main);return;}
   try{const response=await fetch(`/locales/en/${name}.html`);if(!response.ok)throw Error('English document unavailable');const html=await response.text();if(generation===documentGeneration&&language()==='en')main.innerHTML=html;}catch(error){console.error(error);}
 }
 window.addEventListener('junqi-language',localizeDocument);localizeDocument();localize();

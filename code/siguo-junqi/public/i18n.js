@@ -55,7 +55,9 @@ export function translateText(text,language='zh'){
   return value.replace(phrasePattern,match=>translations[match]);
 }
 export function language(){try{return localStorage.getItem('junqi-language')==='en'?'en':'zh';}catch{return 'zh';}}
-const originalText=new WeakMap(),originalAttrs=new WeakMap();
+const originalText=new WeakMap(),originalAttrs=new WeakMap(),documentSources=new WeakMap();
+// 在任何本地化改写 DOM 之前保存文档正文中文原文，供语言切换往返恢复。
+export function originalDocumentHtml(main){return documentSources.get(main);}
 const protectedSelector='script,style,textarea,code,pre,.chat-content,.signature-snippet,.katex,[contenteditable],[data-no-i18n],[data-username],.cf-rated:not(.rank-badge):not(#profile-rank),#profile-name,a[href*="/profile/"],.chat-reactions,.room-name,.code-background';
 function localizeNode(node){
   const parent=node.parentElement;if(!parent||parent.closest(protectedSelector))return;
@@ -71,6 +73,7 @@ export function localize(root=document.body){
 }
 export function setLanguage(value){localStorage.setItem('junqi-language',value==='en'?'en':'zh');window.dispatchEvent(new Event('junqi-language'));}
 if(typeof window!=='undefined'){
+  if(typeof document!=='undefined'&&document.querySelectorAll)for(const main of document.querySelectorAll('main.document-shell'))documentSources.set(main,main.innerHTML);
   let queued=false;const observer=new MutationObserver(()=>{if(queued)return;queued=true;queueMicrotask(()=>{queued=false;observer.disconnect();localize();document.documentElement.lang=language()==='en'?'en':'zh-CN';observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['title','placeholder','aria-label']});});});
   observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['title','placeholder','aria-label']});
   let originalTitle=document.title,renderedTitle=originalTitle;

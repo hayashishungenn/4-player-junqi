@@ -70,10 +70,14 @@ export function analyzeReplay(replay, options = {}) {
   const seatsFromPlayers = frames[0]?.state?.players
     ? frames[0].state.players.map(p => p.seat) : [];
   const warnings = [];
-  if (!frames.length) warnings.push('没有局面帧，无法分析。');
-  if (frames.length < logs.length) warnings.push(`局面帧(${frames.length})少于棋步(${logs.length})，末尾棋步可能缺少走子前局面。`);
+  const warningCodes = [];
+  const warn = (code, message) => { warningCodes.push(code); warnings.push(message); };
+  // 采样完成但实战着法未进入比较的步号；这些步不算“预算耗尽”，也不能计入已分析。
+  const uncomparedPlies = new Set();
+  if (!frames.length) warn('missing-frames', '没有局面帧，无法分析。');
+  if (frames.length < logs.length) warn('frame-shortage', `局面帧(${frames.length})少于棋步(${logs.length})，末尾棋步可能缺少走子前局面。`);
   if (logs.some(log => !Number.isInteger(log.frameIndex)) && frames.length > logs.length)
-    warnings.push('旧棋谱缺少逐帧索引且含非走子帧，评分可能对应错误局面。');
+    warn('legacy-replay', '旧棋谱缺少逐帧索引且含非走子帧，评分可能对应错误局面。');
 
   let rngState = seed >>> 0;
   const rng = () => ((rngState = (1664525 * rngState + 1013904223) >>> 0) / 4294967296);
@@ -114,6 +118,7 @@ export function analyzeReplay(replay, options = {}) {
     const analysis = evaluateMoveSet(view, { from: log.from, to: log.to },
       historyForSeat(logs, i, log.seat),
       { budgetMs: stepBudget, maxCandidates, maxSamples, rng });
+    if (analysis.unanalyzedReason === 'uncompared-move') uncomparedPlies.add(i + 1);
     moves.push({
       ply: i + 1, frameIndex, seat: log.seat, username: log.username || null,
       from: log.from, to: log.to,
@@ -130,8 +135,23 @@ export function analyzeReplay(replay, options = {}) {
     });
   });
 
-  const unanalyzed = moves.filter(m => m.analysis.errorClass === 'unanalyzed').length;
-  if (unanalyzed) warnings.push(`整局计算预算耗尽，${unanalyzed} 步未完成分析。`);
+  // 无合法着法等其他未能比较的情形也一并扣除；预算耗尽与缺帧已有各自分类。
+  for (const move of moves) {
+    if (move.analysis.ok === false && !uncomparedPlies.has(move.ply)
+      && !['unanalyzed', 'unknown'].includes(move.analysis.errorClass)) uncomparedPlies.add(move.ply);
+  }
+  const uncompared = uncomparedPlies.size;
+  const budgetExhausted = moves.filter(m => m.analysis.errorClass === 'unanalyzed' && !uncomparedPlies.has(m.ply)).length;
+  const missingFrame = moves.filter(m => m.analysis.errorClass === 'unknown').length;
+  if (budgetExhausted) warn('budget-exhausted', `整局计算预算耗尽，${budgetExhausted} 步未完成分析。`);
+  if (missingFrame) warn('missing-frame', `${missingFrame} 步缺少走子前局面帧。`);
+  if (uncompared) warn('uncompared-move', `${uncompared} 步未能比较实战着法，未计入已分析。`);
+  const analyzedMoves = moves.length - budgetExhausted - missingFrame - uncompared;
+  const coverage = { analyzedMoves, totalMoves: logs.length, limited: analyzedMoves < logs.length };
+  // 机器可读状态：前端不得再从中文告警子串推断报告是否完整。
+  const status = !frames.length ? 'missing'
+    : warningCodes.some(code => ['legacy-replay', 'frame-shortage', 'budget-exhausted', 'missing-frame', 'uncompared-move'].includes(code))
+      ? 'partial' : 'ready';
 
   const order = ['best', 'good', 'inaccuracy', 'mistake', 'blunder'];
   const perSeat = {};
@@ -166,6 +186,7 @@ export function analyzeReplay(replay, options = {}) {
     startedAt: replay.startedAt ?? null, finishedAt: replay.finishedAt ?? null,
     ratingChanges: replay.ratingChanges || null,
     summary: { totalMoves: moves.length, perSeat, errorOrder: order },
+    status, warningCodes, coverage,
     moves, curve, blunders, warnings,
     calibrationNote: CALIBRATION_NOTE,
   };

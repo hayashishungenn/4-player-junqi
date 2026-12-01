@@ -22,7 +22,8 @@ test('case insensitive identity, access restrictions, ratings, leave acknowledge
  assert.equal((await api('/api/profile/hOsT')).body.username,'Host');
  assert.equal((await api('/api/ratings','GET',undefined,auth.BotOne.token)).status,403);
  assert.equal((await api('/api/program','GET',undefined,auth.BotOne.token)).status,200);
- for(const rating of [-100,8000])assert.equal((await api('/api/admin/accounts/host/rating','PATCH',{rating},null,true)).body.rating,rating);
+ assert.equal((await api('/api/admin/accounts/host/rating','PATCH',{rating:-100},null,true)).status,400);
+ assert.equal((await api('/api/admin/accounts/host/rating','PATCH',{rating:8000},null,true)).body.rating,8000);
  assert.equal((await api('/api/admin/accounts/host/rating','PATCH',{rating:8001},null,true)).status,400);
  assert.equal((await api('/api/admin/accounts/host/block','PATCH',{blocked:true},null,true)).status,200);
  assert.equal((await api('/api/login','POST',{username:'HOST',password:'test1234'})).status,200);

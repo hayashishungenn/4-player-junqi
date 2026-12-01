@@ -7,6 +7,7 @@
     "start": "node server/server.js",
     "dev": "node --watch server/server.js",
     "test": "node --test --test-concurrency=1",
+    "verify": "npm test",
     "benchmark:bots": "node scripts/benchmark-bots.js",
     "build:bot": "node scripts/build-reference-bot.js",
     "build:pages": "node scripts/build-pages.js && node scripts/build-locales.js",

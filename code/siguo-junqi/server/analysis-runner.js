@@ -5,6 +5,7 @@
 // 对外 submitAnalysis() 返回 Promise，解析为与同步版完全相同结构的报告，保持 API 兼容。
 
 import { Worker } from 'node:worker_threads';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,6 +15,8 @@ const WORKER_FILE = path.join(__dirname, 'analysis-worker.js');
 export const MAX_CONCURRENT = Math.max(1, Number(process.env.SIGUO_ANALYSIS_WORKERS) || 2);
 export const MAX_TOTAL_BUDGET_MS = Math.max(50, Math.min(120000, Number(process.env.SIGUO_ANALYSIS_MAX_MS) || 30000));
 const DEFAULT_TOTAL_BUDGET_MS = Math.max(50, Math.min(MAX_TOTAL_BUDGET_MS, Number(process.env.SIGUO_ANALYSIS_TOTAL_MS) || 12000));
+// 排队任务必须设上限：否则大量并发分析会让 promise 无限堆积，客户端一直等不到结果。
+const MAX_QUEUE = Math.max(1, Number(process.env.SIGUO_ANALYSIS_QUEUE) || 32);
 const DEDUPE_TTL_MS = 60000;
 const TIMEOUT_GRACE_MS = 3000;
 
@@ -86,6 +89,10 @@ export function submitAnalysis(key, replay, options = {}) {
     stats.deduped += 1;
     return existing.promise;
   }
+  // 队列已满时立即拒绝，不让调用方进入无限等待；去重缓存不受影响。
+  if (queue.length >= MAX_QUEUE) {
+    return Promise.reject(Object.assign(new Error('分析任务队列已满，请稍后重试'), { code: 'ANALYSIS_BUSY' }));
+  }
   const totalBudgetMs = Math.max(50, Math.min(MAX_TOTAL_BUDGET_MS,
     Number(options.totalBudgetMs) || DEFAULT_TOTAL_BUDGET_MS));
   let resolve, reject;
@@ -108,11 +115,13 @@ export function submitAnalysis(key, replay, options = {}) {
 
 export function analysisStats() {
   return { ...stats, queued: queue.length, maxConcurrent: MAX_CONCURRENT,
-    maxTotalBudgetMs: MAX_TOTAL_BUDGET_MS, defaultTotalBudgetMs: DEFAULT_TOTAL_BUDGET_MS };
+    maxQueue: MAX_QUEUE, maxTotalBudgetMs: MAX_TOTAL_BUDGET_MS, defaultTotalBudgetMs: DEFAULT_TOTAL_BUDGET_MS };
 }
 
 export function taskKey({ code, maxMoves, budgetMs, replay }) {
-  const logs = replay.logs || [], frames = replay.frames || [];
-  const marker = `${code}|${maxMoves}|${budgetMs}|${logs.length}|${frames.length}|${logs.at(-1)?.time || 0}|${frames.at(-1)?.time || 0}`;
-  return marker;
+  // 旧实现只用日志/帧数量加末尾时间做指纹：换掉中间一步、让末尾时间相同，
+  // 就会复用上一份错误报告。这里改为对所有日志与帧做内容哈希。
+  const logs = replay?.logs ?? [], frames = replay?.frames ?? [];
+  const marker = JSON.stringify({ code, maxMoves, budgetMs, logs, frames });
+  return crypto.createHash('sha256').update(marker).digest('hex');
 }
