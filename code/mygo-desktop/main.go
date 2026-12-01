@@ -4,6 +4,8 @@ import (
 	"context"
 	"html"
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,6 +154,14 @@ func main() {
 		desktop.launcher = launcher.New(cfg)
 	} else {
 		desktop.launcher = launcher.New(launcher.Config{Port: "0", WindowURL: "about:blank"})
+	}
+	if os.Getenv("SIGUO_DESKTOP_PPROF") == "1" {
+		go func() {
+			log.Printf("[desktop] pprof listening on 127.0.0.1:6060")
+			if err := http.ListenAndServe("127.0.0.1:6060", nil); err != nil {
+				log.Printf("[desktop] pprof stopped: %v", err)
+			}
+		}()
 	}
 	mygo.Bind(desktop)
 	mygo.App.OnWillQuit(func(e *mygo.QuitEvent) { desktop.requestQuit() })
