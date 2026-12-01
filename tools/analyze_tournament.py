@@ -80,7 +80,8 @@ def main():
     P = Path(args.data)
     OUT = Path(args.out)
     B = args.bootstrap
-    rows = [json.loads(l) for l in P.open(encoding='utf-8')]
+    with P.open(encoding='utf-8') as f:
+        rows = [json.loads(l) for l in f]
     meta = [r for r in rows if r['type'] == 'meta'][0]
     games = [r for r in rows if r['type'] == 'game']
 

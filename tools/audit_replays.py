@@ -4,7 +4,8 @@
 1) 对照 trace 验证动作序列复现；
 2) 记录终局原因、step_count、no_capture；
 3) 每步检查 obs 的敌方 belief 通道（28:52）：
-   - 概率合法（每行 0 或 1，无负值）——不可能兵种严格归 0
+   - 概率合法性逐元素检查：每个值落在 [-tol, 1+tol]（不再用整行求和掩盖正负抵消）；
+     行和<1 区分为军旗阵亡后合法旗通道清零与真正非法概率，分列统计
    - 信息隔离：belief 峰值不得系统性精确指向敌方真实棋子位置（亮旗除外）
    - 观测编码：obs 中的 belief 必须等于 tracker.beliefs 按 ROTATE_K[seat] 旋转的结果
 4) 包装 env.tracker.on_commander_dead，记录旗通道（第 11 通道）清零前后的行和。
@@ -149,7 +150,8 @@ def install_flag_channel_probe(env):
 
 
 data_path = args.data.expanduser().resolve()
-rows = [json.loads(l) for l in data_path.open(encoding='utf-8')]
+with data_path.open(encoding='utf-8') as f:
+    rows = [json.loads(l) for l in f]
 games = [r for r in rows if r['type'] == 'game']
 
 # 分层抽样：每个 checkpoint 每类 --per-class 局；样本不足则全取并记 shortfall
@@ -221,7 +223,10 @@ for g in selected:
     if flag_events is None and flag_probe_error is None:
         flag_probe_error = flag_error
     replay_trace = []
-    belief_viol = 0
+    belief_viol = 0                     # 出现逐元素越界的步数（兼容原字段名）
+    belief_illegal_elements = 0         # 越出 [-tol, 1+tol] 的格子总数
+    belief_rowsum_legal_flag_zero = 0   # 军旗阵亡导致合法旗通道清零的行数
+    belief_rowsum_illegal = 0           # 无法由合法清零解释的行和异常
     belief_encoding_mismatch = 0
     belief_peak_exact = 0     # belief 峰值精确命中敌方真实棋子（非亮旗）次数
     belief_rows_checked = 0
@@ -236,11 +241,24 @@ for g in selected:
         k = T.ROTATE_K[seat]
         for ei, en in enumerate(enemies):
             tr = env.tracker.beliefs[en]  # [17,17,12] authoritative, 原始坐标
-            sums = tr.sum(axis=2)
-            nz = sums[sums > 1e-6]
-            if np.any(np.abs(nz - 1.0) > 1e-3):
+            tol = 1e-3
+            # 逐元素检查，避免“某格 >1、另一格 <0”在行和上相互抵消。
+            bad = (tr < -tol) | (tr > 1.0 + tol)
+            if np.any(bad):
                 belief_viol += 1
-            belief_rows_checked += len(nz)
+            belief_illegal_elements += int(np.count_nonzero(bad))
+            sums = tr.sum(axis=2)
+            belief_rows_checked += sums.size
+            # train_junqi_5070ti.py:141-144 军旗阵亡后整条旗通道清零，
+            # 非真旗格的行和因此小于 1：仅在已触发该事件的座位且该格旗通道为 0 时
+            # 记为合法，其余行和异常计入真正非法概率。
+            flag_zeroed = en in {e['seat'] for e in (flag_events or [])}
+            short = sums < 1.0 - tol
+            over = sums > 1.0 + tol
+            legal_short = short & (tr[:, :, 11] == 0.0) if flag_zeroed else np.zeros_like(short)
+            belief_rowsum_legal_flag_zero += int(np.count_nonzero(legal_short))
+            belief_rowsum_illegal += int(np.count_nonzero(short & ~legal_short))
+            belief_rowsum_illegal += int(np.count_nonzero(over))
 
             # 观测编码一致性：obs 应等于 tr 的旋转结果
             expected = np.stack([np.rot90(tr[:, :, t], k=k) for t in range(12)], axis=0)
@@ -276,6 +294,9 @@ for g in selected:
         'winner': info.get('winner_team', -1), 'termination': g['termination'],
         'trace_match': match, 'replay_plies': len(replay_trace), 'recorded_plies': g['plies'],
         'belief_prob_violations': belief_viol,
+        'belief_illegal_elements': belief_illegal_elements,
+        'belief_rowsum_legal_flag_zero': belief_rowsum_legal_flag_zero,
+        'belief_rowsum_illegal': belief_rowsum_illegal,
         'belief_encoding_mismatches': belief_encoding_mismatch,
         'belief_exact_match_nonflag': belief_peak_exact,
         'belief_rows_checked': belief_rows_checked,
@@ -293,6 +314,10 @@ for r in reports:
 n_match = sum(1 for r in reports if r['trace_match'])
 print(f'\ntrace 复现: {n_match}/{len(reports)}')
 print(f'belief 概率违规局数: {sum(1 for r in reports if r["belief_prob_violations"]>0)}/{len(reports)}')
+print(f'belief 逐元素越界格数: {sum(r["belief_illegal_elements"] for r in reports)}')
+print(f'行和<1（合法旗通道清零，train_junqi_5070ti.py:141-144）: '
+      f'{sum(r["belief_rowsum_legal_flag_zero"] for r in reports)}')
+print(f'行和异常（真正非法概率）: {sum(r["belief_rowsum_illegal"] for r in reports)}')
 print(f'belief 观测编码不一致局数: {sum(1 for r in reports if r["belief_encoding_mismatches"]>0)}/{len(reports)}')
 print(f'非亮旗 belief 精确命中敌方真实棋子的局数: '
       f'{sum(1 for r in reports if r["belief_exact_match_nonflag"]>0)}/{len(reports)}')
