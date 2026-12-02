@@ -332,7 +332,7 @@ select { padding: 0 0.8rem; }
 .piece-body { stroke: rgba(8,8,6,.75); stroke-width: .06; rx: .1; }
 .piece-border { fill: none; stroke: rgba(232, 200, 90, .4); stroke-width: .045; rx: .12; }
 .piece-shine { fill: rgba(255,255,255,.16); pointer-events: none; }
-.piece-label { fill: #fff; font-size: .37px; font-weight: 900; text-anchor: middle; dominant-baseline: middle; pointer-events: none; paint-order: stroke; stroke: rgba(0,0,0,.65); stroke-width: .06px; }
+.piece-label { fill: #fff; font-size: .40px; font-weight: 900; font-family: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "SimHei", sans-serif; letter-spacing: -.01em; text-anchor: middle; dominant-baseline: middle; pointer-events: none; paint-order: stroke; stroke: rgba(0,0,0,.65); stroke-width: .06px; }
 .last-moved-outline { fill: none; stroke: #fff; stroke-width: .12; pointer-events: none; }
 .piece.selected .piece-body { stroke: #fff1bd; stroke-width: .1; }
 .piece:focus, .node:focus { outline: none; }
@@ -507,7 +507,7 @@ select { padding: 0 0.8rem; }
 .spectators-list { display:grid; gap:.4rem; margin-top:1rem; padding-top:.8rem; border-top:1px solid var(--line); font-size:.76rem; }
 .spectator-row { display:flex; align-items:center; justify-content:space-between; gap:.5rem; color:var(--muted); }
 .kick-button { margin-left:auto; padding:.25rem .4rem; border:1px solid var(--line); color:var(--danger); background:#171717; font-size:.68rem; }
-.piece-guess { fill:#ffe45c; stroke:none; font-family:inherit; font-size:.35px; font-weight:700; text-anchor:middle; dominant-baseline:middle; pointer-events:none; }
+.piece-guess { fill:#ffe45c; stroke:none; font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei","SimHei",sans-serif; font-size:.35px; font-weight:700; text-anchor:middle; dominant-baseline:middle; pointer-events:none; }
 .piece-mark-menu { position:fixed; z-index:50; width:230px; display:grid; grid-template-columns:repeat(4,1fr); gap:1px; padding:4px; border:1px solid #70445d; border-radius:5px; background:#0b0b0b; box-shadow:0 12px 36px rgba(0,0,0,.8); }
 .piece-mark-menu button { min-width:0; padding:.42rem .2rem; border:0; border-radius:3px; color:#ddd; background:#202020; font-size:.75rem; }
 .piece-mark-menu button:hover, .piece-mark-menu button.selected { color:#16000c; background:#ff8dcc; }
