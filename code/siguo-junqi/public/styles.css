@@ -283,49 +283,56 @@ select { padding: 0 0.8rem; }
 .control-button.danger { color: #f0b2ac; background: rgba(149, 52, 45, 0.14); border-color: rgba(226, 105, 95, 0.3); }
 
 .board-stage { position: relative; min-width: 0; padding: 1.2rem; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-.turn-banner { min-height: 1.8rem; margin-bottom: 0.55rem; color: #d0d0d0; font-size: 0.9rem; letter-spacing: 0.05em; }
+.turn-banner { min-height: 1.8rem; margin-bottom: 0.55rem; color: #e8c85a; font-size: 0.95rem; font-weight: 700; letter-spacing: 0.12em; text-shadow: 0 1px 2px rgba(0,0,0,.6); }
+/* QQ 军棋质感：军绿底 + 黄铜铆钉框。布局尺寸与选择器保持不变，只换皮肤。 */
 .board-frame {
   position: relative;
   width: min(100%, calc(100vh - 10rem));
   aspect-ratio: 1;
-  border: 1px solid rgba(170, 170, 170, 0.35);
-  border-radius: 0.4rem;
+  border: 3px solid #6b5a33;
+  outline: 1px solid #1c1c14;
+  outline-offset: 2px;
+  border-radius: 0.6rem;
   overflow: hidden;
-  background: #090909;
-  box-shadow: var(--shadow), inset 0 0 70px rgba(0,0,0,.34), inset 0 0 0 6px rgba(213,174,88,.025);
+  background:
+    radial-gradient(ellipse at 50% 38%, rgba(255,244,200,.07), rgba(0,0,0,.28) 75%),
+    linear-gradient(135deg, #36422c 0%, #2a3325 45%, #20271c 100%);
+  box-shadow: var(--shadow), inset 0 0 90px rgba(0,0,0,.5), inset 0 1px 0 rgba(232,200,90,.28), inset 0 -1px 0 rgba(0,0,0,.55);
 }
-.board-frame::before, .board-frame::after { content: ""; position: absolute; z-index: 1; border: 1px solid rgba(170,170,170,.16); pointer-events: none; opacity:var(--board-opacity,1); }
+.board-frame::before, .board-frame::after { content: ""; position: absolute; z-index: 1; border: 1px solid rgba(212,175,85,.28); pointer-events: none; opacity:var(--board-opacity,1); }
 .board-frame::before { inset: .65rem; }
 .board-frame::after { inset: 1rem; }
 .board-disguise{position:absolute;z-index:0;inset:0;margin:0;padding:1.2rem;overflow:hidden;white-space:nowrap;color:#cccccc;background:#1f1f1f;font:15px/20px Consolas,"Courier New",monospace;font-weight:normal;pointer-events:none}
-.board-tint{position:absolute;z-index:1;inset:0;background:#090909;opacity:var(--board-opacity,1);pointer-events:none}
+.board-tint{position:absolute;z-index:1;inset:0;background:linear-gradient(135deg, #36422c 0%, #2a3325 45%, #20271c 100%);opacity:var(--board-opacity,1);pointer-events:none}
 #game-board { position: relative; z-index: 2; width: 100%; height: 100%; overflow: visible; touch-action: manipulation; opacity:var(--board-opacity,1); }
 .board-emblem { position: absolute; z-index: 2; left: 50%; top: 50%; transform: translate(-50%,-50%); color: rgba(180,180,180,.12); font: 2.3rem STKaiti, KaiTi, serif; pointer-events: none; opacity:var(--board-opacity,1); }
 
-.road { stroke: rgba(188, 188, 188, 0.42); stroke-width: 0.045; }
-.rail-base { stroke: rgba(20, 20, 20, 0.88); stroke-width: 0.15; }
-.rail { stroke: rgba(174, 174, 174, 0.72); stroke-width: 0.055; stroke-dasharray: 0.17 0.1; }
+.road { stroke: rgba(201, 185, 138, 0.6); stroke-width: 0.05; }
+.rail-base { stroke: rgba(16, 22, 14, 0.9); stroke-width: 0.16; }
+.rail { stroke: rgba(232, 223, 192, 0.85); stroke-width: 0.055; stroke-dasharray: 0.17 0.1; }
 .node circle, .node rect { vector-effect: non-scaling-stroke; }
-.node-station { fill: #292929; stroke: rgba(235, 235, 235, .46); stroke-width: .035; }
-.node-camp { fill: rgba(213, 174, 88, .08); stroke: rgba(213, 174, 88, .72); stroke-width: .045; }
-.node-hq { fill: rgba(160, 78, 61, .1); stroke: rgba(204, 133, 103, .72); stroke-width: .045; }
-.node-mark { fill: rgba(240,240,240,.64); font-size: .25px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.node-station { fill: #1d241a; stroke: rgba(201, 185, 138, .8); stroke-width: .045; }
+.node-camp { fill: rgba(120, 160, 90, .22); stroke: rgba(143, 174, 106, .9); stroke-width: .05; }
+.node-hq { fill: rgba(150, 60, 40, .3); stroke: rgba(217, 138, 95, .9); stroke-width: .05; }
+.node-mark { fill: rgba(232, 223, 192, .85); font-size: .25px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
 .node.clickable { cursor: pointer; }
 .node.clickable:hover .node-station, .node.clickable:hover .node-camp, .node.clickable:hover .node-hq { stroke: #f0d08d; stroke-width: .07; }
 .last-move-path {
   fill: none;
-  stroke: #fff;
+  stroke: #ffd75e;
   stroke-width: .13;
   stroke-dasharray: .3 .16;
   stroke-linecap: round;
   pointer-events: none;
-  filter: drop-shadow(0 0 .09px #fff);
+  filter: drop-shadow(0 0 .09px #ffd75e);
 }
-.last-move-arrow{fill:#fff;filter:drop-shadow(0 0 .08px #fff)}
+.last-move-arrow{fill:#ffd75e;filter:drop-shadow(0 0 .08px #ffd75e)}
+/* 棋子立体牌：深色描边 + 顶部高光 + 文字描边，QQ 军棋式牌面。 */
 .piece { cursor: pointer; filter: drop-shadow(0 .07px .08px rgba(0,0,0,.7)); }
-.piece-body { stroke: rgba(255,255,255,.28); stroke-width: .035; rx: .1; }
-.piece-border { fill: none; stroke: rgba(10,10,10,.55); stroke-width: .08; rx: .12; }
-.piece-label { fill: #fff; font-size: .37px; font-weight: 900; text-anchor: middle; dominant-baseline: middle; pointer-events: none; text-shadow: 0 1px 1px #000; }
+.piece-body { stroke: rgba(8,8,6,.75); stroke-width: .06; rx: .1; }
+.piece-border { fill: none; stroke: rgba(232, 200, 90, .4); stroke-width: .045; rx: .12; }
+.piece-shine { fill: rgba(255,255,255,.16); pointer-events: none; }
+.piece-label { fill: #fff; font-size: .37px; font-weight: 900; text-anchor: middle; dominant-baseline: middle; pointer-events: none; paint-order: stroke; stroke: rgba(0,0,0,.65); stroke-width: .06px; }
 .last-moved-outline { fill: none; stroke: #fff; stroke-width: .12; pointer-events: none; }
 .piece.selected .piece-body { stroke: #fff1bd; stroke-width: .1; }
 .piece:focus, .node:focus { outline: none; }
@@ -336,7 +343,14 @@ select { padding: 0 0.8rem; }
 .piece.last-moved { filter: drop-shadow(0 0 .22px rgba(255,255,255,.88)); }
 .piece.revealed .piece-body { stroke: #fff0b1; stroke-width: .075; }
 .empty-selected { fill: rgba(255,255,255,.12); stroke: #f0d08d; stroke-width: .05; }
-.sector-label { fill: rgba(240,240,240,.18); font: .62px STKaiti, KaiTi, serif; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.sector-label { fill: rgba(232,200,90,.5); font: .62px STKaiti, KaiTi, serif; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+/* 大厅快速开始：QQ 大厅式橙色 CTA，未登录访客也能一眼找到下一步。 */
+.quick-start { margin: 0 0 1rem; padding: 1rem 1.1rem; border: 1px solid rgba(232,200,90,.35); border-radius: .6rem; background: linear-gradient(135deg, rgba(232,140,60,.14), rgba(232,140,60,.04)); }
+.quick-start h2 { margin: 0 0 .3rem; font-size: 1.05rem; color: #f0d08d; letter-spacing: .08em; }
+.quick-start p { margin: 0 0 .8rem; color: var(--muted); font-size: .82rem; }
+.quick-start .quick-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+.quick-start .primary-button { background: linear-gradient(180deg, #f0a04b, #d97c26); border-color: #8a4d14; color: #231303; text-decoration: none; }
+.quick-start .secondary-button { text-decoration: none; }
 
 .board-opacity-control{width:min(100%,calc(100vh - 10rem));display:flex;align-items:center;justify-content:center;gap:.6rem;padding-top:.55rem;color:var(--muted);font-size:.78rem}.board-opacity-control input{width:min(15rem,45%)}.board-opacity-control output{min-width:3em}
 .board-controls { width: min(100%, calc(100vh - 10rem)); min-height: 3.2rem; padding-top: 0.75rem; display: flex; justify-content: center; gap: 0.6rem; }

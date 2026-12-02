@@ -22,7 +22,7 @@ const visibilityInput = $("#room-visibility");
 const boardSvg = $("#game-board");
 
 const seatShort = { north: "北", east: "东", south: "南", west: "西" };
-const seatColors = { north: "#70757a", east: "#6b4c35", south: "#274634", west: "#263a55" };
+const seatColors = { north: "#7d838a", east: "#96633a", south: "#2e7a4e", west: "#35639b" };
 const lightSeatColors = { north: "#d6d8da", east: "#f2b8bd", south: "#b9d9c1", west: "#b8c9e5" };
 let boardMeta = null;
 let state = null;
@@ -195,6 +195,7 @@ function showAuthenticated() {
   window.dispatchEvent(new Event('junqi-profile-refresh'));
   $("#login-form").classList.add("logged-in");
   $("#entry-actions").classList.remove("hidden");
+  document.querySelectorAll(".quick-start").forEach((el) => el.classList.add("hidden"));
   $('#create-form').hidden = auth.accountType === 'bot';
   renderRoomList();
 }
@@ -482,6 +483,7 @@ function renderBoard() {
     });
     group.append(svgElement("rect", { x: point.x - 0.47, y: point.y - 0.36, width: 0.94, height: 0.72, class: "piece-border" }));
     group.append(svgElement("rect", { x: point.x - 0.45, y: point.y - 0.34, width: 0.90, height: 0.68, fill: color, class: "piece-body" }));
+    group.append(svgElement("rect", { x: point.x - 0.45, y: point.y - 0.34, width: 0.90, height: 0.26, rx: 0.08, class: "piece-shine" }));
     if (piece.type) {
       const label = svgElement("text", { x: point.x, y: point.y + 0.018, class: "piece-label" });
       label.textContent = boardMeta.pieceNames[piece.type];
