@@ -81,3 +81,21 @@
 - 所有引擎分均为**未校准启发式分**，不是胜率、不换算百分比；错误等级阈值为经验值，需棋力数据校准。
 - 分析时严格使用暗棋视角；真实隐藏兵种只出现在赛后明棋 `truth` 字段，不进入 `analysis` 字段。新分析 API 为同步计算，已限制预算与步数。
 - 棋谱与账号数据仅存本地临时目录用于验证，未提交；未推送远程、未切换分支、未重写历史。
+
+---
+
+## English
+
+Four-player military chess (四国军棋) AI sparring and replay-analysis system. The main project is a minimally modified snapshot of the MIT-licensed `BitByBitG/siguo-junqi` v2.12.2; research reports and the runnable snapshot live in the same repository.
+
+Delivered phases:
+
+- P0 / P0-R: baseline setup and reverse engineering of Just Xiangqi (12 scenarios, 11 verified on device).
+- P1: dark chess, alliance play, automatic/manual deployment, four-seat turn order and win/loss rules.
+- P2: dark-chess sampling, arc-consistency inference, alliance search, engineer/flag tactics and 5 difficulty levels.
+- P3: per-move scoring with candidate scores, error grades, depth, sample count and risk explanation.
+- P4: full replay analysis with score curves, key mistakes and automatic playback.
+- P5: GNN self-play CLI (6 CPU alliance games executed).
+- P6: analysis/hint APIs and replay UI.
+
+Validation: `npm test` 148/148 passed. Engine scores are uncalibrated heuristics, not win rates. The snapshot excludes dependency directories, model weights and account data.
